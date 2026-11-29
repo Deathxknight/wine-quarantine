@@ -56,6 +56,7 @@ esac
 LOGDIR="$GAMEDIR/logs"
 mkdir -p "$LOGDIR"
 ALERTLOG="$LOGDIR/alerts-$(date +%Y%m%d-%H%M%S).log"
+: > "$ALERTLOG"   # a new run starts with an empty log: wq-ui switches to it at once instead of showing the last run until the first line is written
 
 # everything printed from here on (sandbox verify failures, umu tracebacks...)
 # is also saved, so the wq-ui Debug report can include it

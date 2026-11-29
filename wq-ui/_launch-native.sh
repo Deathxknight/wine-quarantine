@@ -61,6 +61,7 @@ case "$EXE_NAME" in *.sh|*.SH) ;; *) chmod u+x "$EXEDIR/$EXE_NAME" ;; esac
 
 LOGDIR="$GAMEDIR/logs"; mkdir -p "$LOGDIR"
 ALERTLOG="$LOGDIR/alerts-$(date +%Y%m%d-%H%M%S).log"
+: > "$ALERTLOG"   # a new run starts with an empty log: wq-ui switches to it at once instead of showing the last run until the first line is written
 LAUNCHLOG="$LOGDIR/launch-$(date +%Y%m%d-%H%M%S).log"
 # (the logger ignores TERM/INT/HUP so it outlives a Stop and the post-run summary can still print)
 exec > >(trap '' TERM INT HUP; tee -a "$LAUNCHLOG") 2>&1

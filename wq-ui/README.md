@@ -26,6 +26,7 @@ Needs PySide6. `integrate.py` keeps backups as `<file>.wq-orig` and supports `--
 | `wq_runlog.py` | Qt-free run log reading: history, timeline, sandbox check, connection attempts, host stats |
 | `wq_visuals.py` | The widgets for the above: shield ring, Runs tab, host map |
 | `wq_themes.py` | The built-in colour themes and the loader for your own |
+| `wq_fonts.py` | Loads your own .ttf / .otf fonts from `~/.config/wq-ui/fonts/` for the font override |
 | `profile.sh` | Turns a game's settings into firejail arguments |
 | `new-native.sh`, `_launch-native.sh` | Create and launch native Linux games |
 | `../lib-extract.sh` | Unpacking helpers shared by both creation scripts (`.iso`, symlink clean-up) |
@@ -38,7 +39,7 @@ Needs PySide6. `integrate.py` keeps backups as `<file>.wq-orig` and supports `--
 * **Add** opens a menu: New game…, Set executable…, Attach a shell script (before launch / after exit), Hide a /dev device…, Open game folder.
 * **Launch / Stop** start and stop the selected games. Double-click a game to launch it.
 * **Rescan** re-reads the games from disk. **Remove** moves the selected game to the Trash.
-* **Settings** sets the quarantine folder, theme and custom CSS. **Debug** opens the checks and report builder.
+* **Settings** sets the quarantine folder, theme, font override and custom CSS. **Debug** opens the checks and report builder.
 * Right-click a game for Launch, Stop, Set executable, Open folder and Remove.
 
 ## Game list
@@ -149,12 +150,16 @@ A finding is a lead, not a verdict. See [pre-launch scanning](../docs/TECHNICAL.
 
 Settings > Theme offers *Follow system*, *Light*, *Dark* and these built-in themes:
 
-* Dark: **Pixel** (pixel-art frames and font), **Cyberpunk**, **Synthwave**, **Matrix** (neon, monospace, sharp corners), **Anime** (sakura pink and sky blue on night-sky indigo, soft rounded corners, pastel gradient buttons), Dracula, Nord, Gruvbox Dark, Catppuccin Mocha, Tokyo Night, Rosé Pine, One Dark, Solarized Dark.
+* Dark: **Pixel** (pixel-art frames and font), **Cyberpunk**, **Synthwave**, **Matrix** (neon, monospace, sharp corners), **Minecraft** (blocky stone-GUI look, Monocraft font), Dracula, Nord, Gruvbox Dark, Catppuccin Mocha, Tokyo Night, Rosé Pine, One Dark, Solarized Dark.
 * Light: Catppuccin Latte, Gruvbox Light, Solarized Light.
 
-The palettes come from the open-source themes of those names (MIT or similar). The neon three are in the style of the usual editor themes, not copies, and Anime is an original palette. `test_core.py` checks that every theme keeps readable text, button and alert contrast.
+The palettes come from the open-source themes of those names (MIT or similar). The neon three are in the style of the usual editor themes, not copies, and Minecraft is an original palette. `test_core.py` checks that every theme keeps readable text, button and alert contrast.
 
 **Pixel** is a built-in dark theme drawn for wq-ui: chunky nine-slice pixel frames with notched corners on buttons, group boxes and text fields, a faint dither tile behind the window, square corners everywhere, amber on night-violet, and the Pixelify Sans font (bundled in `theme_assets/fonts/`, SIL Open Font License). The frames are made by `python3 tools/make_pixel_assets.py`; change the palette there and in `wq_themes.py` to re-skin it.
+
+**Minecraft** is a built-in dark theme drawn for wq-ui: stone-bevel buttons with notched corners and a white hover outline, an emerald accent button, inventory-slot text fields, panels and tabs, pixel tick boxes, stone tool and status bars, a deepslate window tile, a seamless pixel night landscape (square moon, cube trees, torches) behind slightly see-through panels, and a purple-bordered tooltip. It asks for the **Monocraft** font (SIL OFL, by Idrees Hassan), which is not bundled: run `python3 tools/fetch_fonts.py` (or `--user` to install it for your whole account) and restart. Without it the theme falls back to Pixelify Sans, then any monospace font. Art is made by `python3 tools/make_minecraft_assets.py`. It is a fan-style look made of original art and is not affiliated with Mojang or Microsoft.
+
+
 
 A theme's QSS can refer to images as `@assets/<file>`, which resolves to `theme_assets/`. Font credit is in `NOTICE.md`.
 
@@ -171,6 +176,17 @@ QPushButton { border-radius: 0; }   /* anything below is plain QSS for this them
 To port a theme from another project, copy its palette into the tokens (`surface`, `surface_container`, `surface_container_high`, `on_surface`, `on_surface_variant`, `primary`, `on_primary`, `outline`, `error`, `ok`, `warn`).
 
 **CSS order.** Existing setups are unaffected. The order is base light/dark, then the theme's colours, the shared stylesheet, the theme's extras, and last your CSS file from Settings, so it still overrides everything. `{mode}` in the CSS path becomes the chosen theme's base (`light` or `dark`), so matugen files keep working. Names that no longer exist fall back to Follow system.
+
+### Fonts
+
+Put `.ttf` or `.otf` files in `~/.config/wq-ui/fonts/` (Settings > Open folder jumps there) and pick one under **Settings > Font override**. It replaces the theme's font everywhere; *Theme default* switches it off again. Tick *Also use it in the console and alert logs* if you want the log panes to follow too (leave it off to keep a monospace font there).
+
+* **Live.** The folder is watched: a font you copy in is registered at once, and one you delete is unloaded and the theme font comes back. No restart.
+* **Add / Remove.** *Add font…* copies a file into the folder after checking it really is a font (a renamed zip is refused). *Remove* sends the file to the trash, or deletes it where there is no trash. It only ever touches files inside the fonts folder.
+* **Order.** The override sits after the theme and before your CSS file, so a `font-family` in your own CSS still wins.
+* **Safe names.** The family name comes from the font file and is put into a stylesheet, so names containing quotes, braces, semicolons or control characters are refused instead of escaped.
+
+Fonts only change how text looks. wq-ui does not run anything from them. Only install fonts you trust anyway: font parsers have had real bugs.
 
 ## Tabs
 

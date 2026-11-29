@@ -82,7 +82,12 @@ for root in "$@"; do
     rel="${f#"$root"/}"
     if [[ "/$rel" =~ $SKIP_DIR_RE ]]; then SKIPPED+=("$rel|folder not used for games"); continue; fi
     if [ -n "${SKIPLIST[$rel]+x}" ]; then SKIPPED+=("$rel|skip list: ${SKIPLIST[$rel]}"); continue; fi
-    # index files only "include" other files by relative path; the rules themselves are picked up directly
+    # index files only "include" other files by relative path; the rules themselves are picked up directly.
+    # By content as well as by name: a copy such as "foo_index (copy 1).yar" is not caught by the name patterns, and its
+    # relative include then fails in the build folder, which stopped every scan ("can't open include file").
+    if grep -qE '^[[:space:]]*include[[:space:]]+"' "$f" && ! grep -qE '^[[:space:]]*((private|global)[[:space:]]+)*rule[[:space:]]' "$f"; then
+      SKIPPED+=("$rel|index file (only includes other rules)"); continue
+    fi
     case "$(basename "$f")" in index.yar|index.yara|index_*.yar|index_*.yara|*_index.yar|*_index.yara|*-index.yar|*-index.yara) SKIPPED+=("$rel|index file (includes other rules)"); continue ;; esac
     if grep -qE "$SKIP_IMPORT_RE" "$f"; then SKIPPED+=("$rel|imports a module this build may lack"); continue; fi
     if ! "$YARAC" "${YDEFS[@]}" "$f" "$WORK/one.yarc" >"$WORK/err.txt" 2>&1; then
@@ -137,6 +142,17 @@ done
   echo "# Built $(date -u +%Y-%m-%dT%H:%M:%SZ) from: $*"
   for s in "${SKIPPED[@]+"${SKIPPED[@]}"}"; do echo "${s%%|*}: ${s#*|}"; done
 } > "$DEST/SKIPPED.txt"
+
+# A file that compiled where it was found can still break once copied: a relative include whose target was left out.
+# One such file used to make the combined compile fail and then every scan, so check the ones that include anything
+# in their new place and leave out those that fail.
+while IFS= read -r f; do
+  if ! "$YARAC" "${YDEFS[@]}" "$f" "$WORK/one.yarc" >"$WORK/err.txt" 2>&1; then
+    reason="$(head -n1 "$WORK/err.txt" | tr -d '\r' | sed "s#^$DEST/rules/##")"
+    echo "${f#"$DEST/rules/"}: does not compile once copied: ${reason:-unknown error}" >> "$DEST/SKIPPED.txt"
+    rm -f "$f"
+  fi
+done < <(grep -rlE '^[[:space:]]*include[[:space:]]+"' "$DEST/rules" --include='*.yar' --include='*.yara' 2>/dev/null | sort)
 
 mapfile -t ALL < <(find "$DEST/rules" -type f \( -name '*.yar' -o -name '*.yara' \) | sort)
 if "$YARAC" "${YDEFS[@]}" "${ALL[@]}" "$DEST/rules.yarc" >"$WORK/combined.txt" 2>&1; then

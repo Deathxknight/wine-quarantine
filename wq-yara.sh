@@ -24,7 +24,8 @@
 # YARA_FEEDS_UPDATE=0 switches that off.
 # Settings (config.sh / config.local.sh): YARA_RULES (folder from wq-yara-build.sh, or one rule file)
 # YARA_LEVEL (AUTO|WARN|ALERT, default AUTO: see below) YARA_AUTOBUILD (1) YARA_FULL_EVERY_DAYS (7)
-# YARA_MAX_FILESIZE_MB (200) YARA_TIMEOUT (300 seconds) YARA_SANDBOX (1) YARA_EXCLUDE_REGEX
+# YARA_MAX_FILESIZE_MB (200) YARA_TIMEOUT (300 seconds; before a launch, running out of time refuses it) YARA_THREADS (auto = CPUs, max 4)
+# YARA_SANDBOX (1) YARA_EXCLUDE_REGEX
 # Per game, game.conf: YARA_SCAN=0|1 (the "YARA scan" checkbox in wq-ui).
 #
 # YARA_LEVEL=AUTO sorts every match by how serious its rule is (wq-yara-info.py: the rule's own score, or its
@@ -50,6 +51,11 @@ YARA_AUTOBUILD="${YARA_AUTOBUILD:-1}"
 YARA_FULL_EVERY_DAYS="${YARA_FULL_EVERY_DAYS:-7}"
 YARA_MAX_FILESIZE_MB="${YARA_MAX_FILESIZE_MB:-200}"
 YARA_TIMEOUT="${YARA_TIMEOUT:-300}"
+# yara -p: scan files in parallel. auto = the CPU count, at most 4 (more threads mostly add memory, the ruleset is big)
+YARA_THREADS="${YARA_THREADS:-auto}"
+if ! [[ "$YARA_THREADS" =~ ^[1-9][0-9]?$ ]]; then
+  YARA_THREADS="$(nproc 2>/dev/null || echo 1)"; [[ "$YARA_THREADS" =~ ^[0-9]+$ ]] || YARA_THREADS=1; [ "$YARA_THREADS" -le 4 ] || YARA_THREADS=4
+fi
 YARA_SANDBOX="${YARA_SANDBOX:-1}"
 # Default: Wine's registry files are plain text, and PE-oriented rules (Surtr's "Burn\\" string, for one) hit them on
 # clean prefixes. The registry is checked by reg-diff.sh instead. Set YARA_EXCLUDE_REGEX="" to scan them anyway.
@@ -84,7 +90,7 @@ rules_stale() {
   [ -n "$(find "$QROOT/third_party/signature-base-yara" "$QROOT/third_party/yara-rules" -type f -newer "$mark" -print -quit 2>/dev/null)" ] && return 0
   # rules fetched by wq-yara-update.py (only rule files count, so a "last checked" stamp does not force a rebuild)
   [ -n "$(find "$QROOT/_yara-feeds" -type f \( -name '*.yar' -o -name '*.yara' \) -newer "$mark" -print -quit 2>/dev/null)" ] && return 0
-  [ -n "$(find "$QROOT" -maxdepth 1 -name 'yara-skip*.txt' -newer "$mark" -print -quit 2>/dev/null)" ] && return 0
+  [ -n "$(find "$QROOT" -maxdepth 1 \( -name 'yara-skip*.txt' -o -name 'wq-yara-build.sh' \) -newer "$mark" -print -quit 2>/dev/null)" ] && return 0
   [ "$(sed -n 2p "$mark" 2>/dev/null)" = "$(yara_version)" ] || return 0
   return 1
 }
@@ -150,6 +156,13 @@ GAMEDIR="$(readlink -f "$GAMEDIR")"
 LOGDIR="$GAMEDIR/logs"; mkdir -p "$LOGDIR"
 
 [ "${YARA_SCAN:-1}" != 0 ] && [ "$(conf_get YARA_SCAN 1)" != 0 ] || exit 0
+# Per-game limits (game.conf, the "Scan limits" box in wq-ui): YARA_TIMEOUT = seconds for the whole scan,
+# YARA_MAX_FILESIZE_MB = larger files are not scanned. Empty keeps the config.sh value, a bad value is ignored.
+_ynum() {   # <key> <min> <max>   (key is also the variable it sets)
+  local v; v="$(conf_get "$1" "")"; [ -n "$v" ] || return 0
+  if [[ "$v" =~ ^[0-9]{1,7}$ ]] && [ "$((10#$v))" -ge "$2" ] && [ "$((10#$v))" -le "$3" ]; then printf -v "$1" '%s' "$((10#$v))"
+  else log WARN "ignoring $1='$v' in game.conf (a whole number from $2 to $3 is expected), using ${!1}"; fi
+}
 [ "$WHEN" != manual ] || FULL=1
 case "$YARA_LEVEL" in AUTO|WARN|ALERT) ;; *) YARA_LEVEL=AUTO ;; esac
 
@@ -167,6 +180,8 @@ log() {
     INFO)  printf '%b[INFO]  %s%b\n' "$GRN" "$msg" "$NC" ;;
   esac
 }
+_ynum YARA_TIMEOUT 1 86400
+_ynum YARA_MAX_FILESIZE_MB 1 1000000
 
 # cannot_run <reason>: before a launch a ticked-but-unusable scan refuses the launch, otherwise it is a warning
 cannot_run() {
@@ -179,6 +194,11 @@ cannot_run() {
 }
 
 find "$LOGDIR" -maxdepth 1 -type f -name 'yara-*.log' -mtime +"${LOG_RETENTION_DAYS:-30}" -delete 2>/dev/null || true
+
+# Progress for wq-ui's bar (wq_progress in config.sh). Every stage below that can take a while says what it is doing:
+# the log stays quiet through them (fetching rules, building the ruleset, the scan itself), which looks like a hang.
+wq_progress "$LOGDIR" yara 0 0 "preparing: checking yara and the rules"
+trap 'wq_progress_end "$LOGDIR"' EXIT
 
 # is yara usable?
 if ! command -v "$YARA_BIN" >/dev/null 2>&1; then
@@ -202,6 +222,8 @@ if [ "${YARA_FEEDS_UPDATE:-1}" = 1 ] && [ "$YARA_RULES" = "$DEFAULT_RULES" ] && 
   UPD_SIG="$(cksum < "$QROOT/wq-yara-update.py" 2>/dev/null)"   # a new version of the updater is tried at once
   if [ -z "$(find "$FAILMARK" -mmin -360 -print -quit 2>/dev/null)" ] || [ "$(cat "$FAILMARK" 2>/dev/null)" != "$UPD_SIG" ]; then
     mkdir -p "$QROOT/_yara-feeds" 2>/dev/null
+    wq_progress "$LOGDIR" yara 0 0 "preparing: fetching the YARAhub rules (up to 2 minutes, once a day)"
+    log INFO "Scan progress: yara: fetching the YARAhub rules (once a day, up to 2 minutes)"
     UPD_OUT="$(timeout 120 python3 "$QROOT/wq-yara-update.py" 2>&1)"; UPD_RC=$?
     printf '%s\n' "$UPD_OUT" >> "$RAWLOG"
     if [ "$UPD_RC" -eq 0 ]; then
@@ -218,6 +240,8 @@ fi
 if [ "$YARA_AUTOBUILD" = 1 ] && [ "$YARA_RULES" = "$DEFAULT_RULES" ] && { ! rules_present || rules_stale; }; then
   if command -v "$YARAC_BIN" >/dev/null 2>&1; then
     printf '%bwq: building the YARA ruleset from third_party/ (first run, and after rule or yara updates) ...%b\n' "$GRN" "$NC"
+    wq_progress "$LOGDIR" yara 0 0 "preparing: building the ruleset from the rule files (a few minutes, only after rule updates)"
+    log INFO "Scan progress: yara: building the ruleset from the rule files (a few minutes, only after rule updates)"
     if SUMMARY="$(build_rules)"; then
       log INFO "YARA: ruleset built ($SUMMARY)"
     else
@@ -233,6 +257,7 @@ if ! rules_present; then
 fi
 
 # what to scan
+wq_progress "$LOGDIR" yara 0 0 "preparing: listing the files to scan"
 TARGETS=("$GAMEDIR/game")
 IS_NATIVE=0
 [ "$(read_game_conf "$GAMEDIR" RUNNER 2>/dev/null || true)" = "native" ] && IS_NATIVE=1
@@ -258,7 +283,7 @@ SKIP_RUNTIME=""; [ -f "$BASELINE" ] && SKIP_RUNTIME=1
 LIST="$LOGDIR/.yara-list.$$"
 NEWSTAMP="$GAMEDIR/.yara-stamp.new.$$"
 STAGED=""
-trap 'rm -f "$LIST" "$LIST.f" "$NEWSTAMP"; [ -n "$STAGED" ] && rm -rf "$STAGED"' EXIT
+trap 'rm -f "$LIST" "$LIST.f" "$LIST".c[0-9][0-9][0-9] "$LIST.sums" "$LIST.empty" "$LIST.u" "$LIST.replay" "$LIST.map" "$CACHE.new.$$" "$NEWSTAMP"; [ -n "$STAGED" ] && rm -rf "$STAGED"; wq_progress_end "$LOGDIR"' EXIT
 touch "$NEWSTAMP"    # taken before the scan, so files written during it are caught next time
 
 : > "$LIST"
@@ -301,6 +326,7 @@ if [ "$NFILES" -eq 0 ]; then
   exit 0
 fi
 printf '%bYARA: scanning %s file(s) (%s) in %s ...%b\n' "$BOLD" "$NFILES" "$MODE_DESC" "$(wq_clean_text "$GAMENAME")" "$NC"
+log INFO "Scan progress: yara: $NFILES file(s) to check ($MODE_DESC); loading the rules first, which can take a minute"
 
 # the scan, in a no-network firejail when available. The jail must see the game, the list and the
 # rules; --private (empty $HOME) is only used when none of them lives under $HOME.
@@ -360,6 +386,103 @@ else
   YFLAG=(-d filename= -d filepath= -d extension= -d filetype= -d owner=)
 fi
 
+# Hash cache. A file's matches depend only on its bytes and the rules, so a file already scanned with this exact ruleset
+# is not scanned again: its stored matches are replayed instead (<game>/.yara-cache, lines: sha256 TAB ruleset-id TAB
+# rule,rule or "-" for no match). Without this a game that matches anything (every Unity game: mono-2.0-bdwgc.dll and
+# friends) rescans everything at each launch, because a match forces a full scan until one comes back clean. The ruleset
+# id covers the yara version, its options and the rule contents, so any rule update (the feeds refresh daily) starts
+# from empty. Hashing is much cheaper than scanning, but not free: YARA_HASH_CACHE=0 switches it off.
+CACHE="$GAMEDIR/.yara-cache"; RULEID=""; CACHED_N=0; NSCAN="$NFILES"; REPLAY="$LIST.replay"; HMAP="$LIST.map"
+: > "$REPLAY"; : > "$HMAP"
+if [ "${YARA_HASH_CACHE:-1}" = 1 ] && command -v sha256sum >/dev/null 2>&1 && command -v awk >/dev/null 2>&1; then
+  wq_progress "$LOGDIR" yara 0 0 "checking which of the $NFILES files were already scanned with these rules (hash cache)"
+  RULEID="$( { "$YARA_BIN" --version 2>/dev/null; printf '%s\n' "${YFLAG[@]}"; printf '%s\0' "${RULEARGS[@]}" | xargs -0 cat 2>/dev/null; } | sha256sum | cut -c1-32)"
+  xargs -d '\n' -a "$LIST" sha256sum -- 2>/dev/null > "$LIST.sums"
+  [ -f "$CACHE" ] || : > "$CACHE"
+  CACHED_N="$(awk -F'\t' -v id="$RULEID" -v replay="$REPLAY" -v map="$HMAP" -v listu="$LIST.u" '
+    FILENAME == ARGV[1] { if ($2 == id) c[$1] = $3; next }
+    FILENAME == ARGV[2] { if (substr($0, 65, 2) == "  " && substr($0, 1, 64) ~ /^[0-9a-f]+$/) hp[substr($0, 67)] = substr($0, 1, 64); next }
+    { p = $0; h = hp[p]
+      if (h != "" && (h in c)) { n = split(c[h], r, ","); for (i = 1; i <= n; i++) if (r[i] != "-" && r[i] ~ /^[A-Za-z0-9_]+$/) print r[i] " " p > replay; cached++ }
+      else { print p > listu; if (h != "") print h "\t" p > map } }
+    END { print cached + 0 }' "$CACHE" "$LIST.sums" "$LIST" 2>/dev/null)"
+  CACHED_N="${CACHED_N:-0}"; [[ "$CACHED_N" =~ ^[0-9]+$ ]] || CACHED_N=0
+  if [ "$CACHED_N" -gt 0 ] && [ -f "$LIST.u" -o "$CACHED_N" -eq "$NFILES" ]; then
+    [ -f "$LIST.u" ] && mv -f "$LIST.u" "$LIST" || : > "$LIST"
+    NSCAN="$(wc -l < "$LIST")"
+    log INFO "YARA: $CACHED_N of $NFILES file(s) were already scanned with these rules (same contents): their earlier matches are reused, $NSCAN to scan"
+  else
+    CACHED_N=0; rm -f "$LIST.u"; : > "$REPLAY"
+  fi
+  rm -f "$LIST.sums"
+fi
+
+# Progress: yara prints nothing until a rule matches, so a big scan looks stuck. With one ruleset (the normal, compiled
+# case) the file list is cut into YARA_PROGRESS_CHUNKS pieces of about equal size in bytes, and the bar moves after
+# each piece. Cost: one more yara start per piece (loading the compiled rules, about a second). With a folder of
+# separate rule files (every rule file is its own pass over all files) the pass is the unit instead.
+# YARA_PROGRESS_CHUNKS=1 scans in a single run, as before.
+NCHUNK="${YARA_PROGRESS_CHUNKS:-16}"
+[[ "$NCHUNK" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$NCHUNK))" -ge 1 ] && [ "$((10#$NCHUNK))" -le 64 ] && NCHUNK=$((10#$NCHUNK)) || NCHUNK=16
+CHUNKLISTS=("$LIST"); CHUNKW=(1); CHUNKN=("$NSCAN"); TOTW=1
+if [ "$NCHUNK" -gt 1 ] && [ "$NSCAN" -gt 1 ] && [ "${#RULEARGS[@]}" -le 1 ]; then
+  # Every piece starts yara again, and that loads the whole ruleset: a big one (thousands of rule files) takes tens of
+  # seconds, so many pieces would cost more than the scan itself. Measure one load (yara on an empty list) and allow
+  # only as many pieces as keep the extra loading under about 20 seconds. Too slow for even two pieces: one run.
+  # The measurement is itself a load, so it is kept (<game>/.yara-loadtime) until the ruleset file changes.
+  LTKEY="$(stat -c '%Y-%s' "${RULEARGS[0]}" 2>/dev/null)-$("$YARA_BIN" --version 2>/dev/null)"; LOADMS=""
+  if [ -f "$GAMEDIR/.yara-loadtime" ]; then
+    read -r _k _ms < "$GAMEDIR/.yara-loadtime" 2>/dev/null
+    [ "${_k:-}" = "$(printf '%s' "$LTKEY" | cksum | cut -d' ' -f1)" ] && [[ "${_ms:-}" =~ ^[0-9]{1,9}$ ]] && LOADMS="$_ms"
+  fi
+  if [ -z "$LOADMS" ]; then
+    : > "$LIST.empty"
+    wq_progress "$LOGDIR" yara 0 0 "preparing: timing how long yara takes to load the rules (once per ruleset)"
+    _t0="$(date +%s%N)"
+    timeout 300 "${SBX[@]+"${SBX[@]}"}" "$YARA_BIN" -w "${YFLAG[@]+"${YFLAG[@]}"}" --scan-list "${RULEARGS[0]}" "$LIST.empty" >/dev/null 2>&1
+    _t1="$(date +%s%N)"; rm -f "$LIST.empty"
+    LOADMS=$(( (_t1 - _t0) / 1000000 )); [ "$LOADMS" -ge 200 ] || LOADMS=200
+    printf '%s %s\n' "$(printf '%s' "$LTKEY" | cksum | cut -d' ' -f1)" "$LOADMS" > "$GAMEDIR/.yara-loadtime" 2>/dev/null
+  fi
+  _max=$(( 20000 / LOADMS )); [ "$_max" -ge 1 ] || _max=1
+  if [ "$_max" -lt "$NCHUNK" ]; then
+    NCHUNK="$_max"
+    if [ "$NCHUNK" -le 1 ]; then
+      log INFO "Scan progress: yara: loading the ruleset takes about $((LOADMS / 1000))s, so the scan runs in one piece (a longer wait with no progress steps; the clock in the progress bar still runs)"
+    else
+      log INFO "Scan progress: yara: loading the ruleset takes about $((LOADMS / 1000))s, so the scan is split into only $NCHUNK pieces"
+    fi
+  fi
+fi
+if [ "$NCHUNK" -gt 1 ] && [ "$NSCAN" -gt 1 ] && [ "${#RULEARGS[@]}" -le 1 ]; then
+  # weight of a file = its size + 4 KiB (so empty files still count). Output: "<chunk> <weight> <files>" per non-empty chunk.
+  CHUNKMETA="$(xargs -d '\n' -a "$LIST" stat -c '%s %n' -- 2>/dev/null | awk -v n="$NCHUNK" -v pre="$LIST.c" '
+    { s = $1; sub(/^[0-9]+ /, ""); w[NR] = s + 4096; p[NR] = $0; tot += s + 4096 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        c = int(cum * n / tot); if (c >= n) c = n - 1
+        print p[i] > sprintf("%s%03d", pre, c)
+        cw[c] += w[i]; cf[c]++; cum += w[i]
+      }
+      for (c = 0; c < n; c++) if (cf[c] > 0) printf "%d %d %d\n", c, cw[c], cf[c]
+    }')"
+  if [ -n "$CHUNKMETA" ]; then
+    CHUNKLISTS=(); CHUNKW=(); CHUNKN=(); TOTW=0; _nf=0
+    while read -r _c _w _f; do
+      printf -v _cl '%s.c%03d' "$LIST" "$_c"
+      [ -s "$_cl" ] || continue
+      CHUNKLISTS+=("$_cl"); CHUNKW+=("$_w"); CHUNKN+=("$_f"); TOTW=$((TOTW + _w)); _nf=$((_nf + _f))
+    done <<< "$CHUNKMETA"
+    # a file that vanished between find and stat is in no piece: never scan fewer files than the list has
+    if [ "${#CHUNKLISTS[@]}" -eq 0 ] || [ "$_nf" -ne "$NSCAN" ]; then
+      CHUNKLISTS=("$LIST"); CHUNKW=(1); CHUNKN=("$NSCAN"); TOTW=1
+    fi
+  fi
+fi
+[ "$NSCAN" -gt 0 ] || { CHUNKLISTS=(); CHUNKW=(); CHUNKN=(); }   # everything came from the cache: nothing to run
+NRF=${#RULEARGS[@]}; [ "$NRF" -ge 1 ] || NRF=1
+WTOTAL=$((TOTW * NRF)); WDONE=0; FDONE=0; RFI=0
+
 ERRF="$RAWLOG.stderr"
 : > "$RAWLOG"; : > "$ERRF"
 HITS=0; FATAL=0; TIMEDOUT=0; SHOWN=0
@@ -374,33 +497,76 @@ for _il in "$QROOT/yara-ignore.txt" "$QROOT/yara-ignore.local.txt"; do
     [ -n "$_l" ] && YIGNORE["$_l"]=1
   done < "$_il"
 done
+# one "rule path" line from yara (or replayed from the hash cache): keep it in the raw log, apply yara-ignore*.txt, count it
+handle_match() {
+  local line="$1" rule path
+  [ -n "$line" ] || return 0
+  printf '%s\n' "$line" >> "$RAWLOG"
+  rule="${line%% *}"; path="${line#* }"
+  if [ -n "${YIGNORE[$rule]+x}" ]; then NIGNORED=$((NIGNORED + 1)); return 0; fi
+  HITS=$((HITS + 1))
+  HITFILES+=("$path"); HITRULES+=("$rule")
+  if [ "$YARA_LEVEL" != AUTO ] && [ "$SHOWN" -lt 20 ]; then
+    SHOWN=$((SHOWN + 1))
+    log "$YARA_LEVEL" "YARA: $rule matched ${path#"$GAMEDIR"/}"
+  fi
+}
+if [ "$CACHED_N" -gt 0 ] && [ -s "$REPLAY" ]; then
+  while IFS= read -r line; do handle_match "$line"; done < "$REPLAY"
+fi
+
 for rf in "${RULEARGS[@]}"; do
   RCF="$RAWLOG.rc"
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    printf '%s\n' "$line" >> "$RAWLOG"
-    rule="${line%% *}"; path="${line#* }"
-    if [ -n "${YIGNORE[$rule]+x}" ]; then NIGNORED=$((NIGNORED + 1)); continue; fi
-    HITS=$((HITS + 1))
-    HITFILES+=("$path"); HITRULES+=("$rule")
-    if [ "$YARA_LEVEL" != AUTO ] && [ "$SHOWN" -lt 20 ]; then
-      SHOWN=$((SHOWN + 1))
-      log "$YARA_LEVEL" "YARA: $rule matched ${path#"$GAMEDIR"/}"
+  RF_T0=$SECONDS; FDONE=0
+  for ci in "${!CHUNKLISTS[@]}"; do
+    # YARA_TIMEOUT is for one pass over the files with one ruleset, as before, however many pieces it is cut into
+    LEFT=$((YARA_TIMEOUT - (SECONDS - RF_T0)))
+    if [ "$LEFT" -le 0 ]; then TIMEDOUT=1; break; fi
+    if [ "$NRF" -gt 1 ]; then _pl="scanning with rule file $((RFI + 1)) of $NRF"
+    else _pl="scanning: $FDONE of $NSCAN files done"; fi
+    wq_progress "$LOGDIR" yara "$WDONE" "$WTOTAL" "$_pl"
+    # also in the log, so it does not look stuck: one line per piece (per 25 rule files when there are many)
+    if [ "$NRF" -le 1 ] && [ "${#CHUNKLISTS[@]}" -gt 1 ]; then
+      log INFO "Scan progress: yara: piece $((ci + 1)) of ${#CHUNKLISTS[@]} ($FDONE of $NSCAN files done)"
+    elif [ "$NRF" -gt 1 ] && [ "$ci" -eq 0 ] && [ $((RFI % 25)) -eq 0 ]; then
+      log INFO "Scan progress: yara: rule file $((RFI + 1)) of $NRF"
     fi
-  done < <(timeout "$YARA_TIMEOUT" "${SBX[@]+"${SBX[@]}"}" "$YARA_BIN" -w -r "${YFLAG[@]+"${YFLAG[@]}"}" --scan-list "$rf" "$LIST" 2>>"$ERRF"; echo "$?" > "$RCF")
-  RC="$(cat "$RCF" 2>/dev/null)"; rm -f "$RCF"
-  if [ "$RC" = 124 ]; then TIMEDOUT=1
-  elif [ "${RC:-0}" != 0 ]; then
-    # yara reports a file it could not open as "error scanning <file>": that file is skipped, the scan
-    # still counts. Anything else (rules from another yara version, unreadable ruleset) did not scan.
-    grep -qvE '^(error scanning |$)' "$ERRF" && FATAL=1
-  fi
+    while IFS= read -r line; do handle_match "$line"; done < <(timeout "$LEFT" "${SBX[@]+"${SBX[@]}"}" "$YARA_BIN" -w -r -p "$YARA_THREADS" "${YFLAG[@]+"${YFLAG[@]}"}" --scan-list "$rf" "${CHUNKLISTS[$ci]}" 2>>"$ERRF"; echo "$?" > "$RCF")
+    RC="$(cat "$RCF" 2>/dev/null)"; rm -f "$RCF"
+    if [ "$RC" = 124 ]; then TIMEDOUT=1; break
+    elif [ "${RC:-0}" != 0 ]; then
+      # yara reports a file it could not open as "error scanning <file>": that file is skipped, the scan
+      # still counts. Anything else (rules from another yara version, unreadable ruleset) did not scan.
+      if grep -qvE '^(error scanning |$)' "$ERRF"; then FATAL=1; break; fi
+    fi
+    WDONE=$((WDONE + ${CHUNKW[$ci]})); FDONE=$((FDONE + ${CHUNKN[$ci]}))
+  done
+  RFI=$((RFI + 1)); WDONE=$((RFI * TOTW))   # a pass that stopped early still moves on to the next rule file
 done
+# Remember what this scan found, per file hash, for the next one. Only after a scan that completed: after a time-out or
+# a failure there is no telling which files were fully checked. A file yara could not open is not remembered as clean,
+# and unexpected yara output (anything but "error scanning") means nothing is stored.
+if [ -n "$RULEID" ] && [ -s "$HMAP" ] && [ "$TIMEDOUT" -eq 0 ] && [ "$FATAL" -eq 0 ] \
+   && ! grep -qvE '^(error scanning |$)' "$ERRF" 2>/dev/null; then
+  { awk -F'\t' -v id="$RULEID" '$2 == id' "$CACHE" 2>/dev/null
+    awk -F'\t' -v id="$RULEID" '
+      FILENAME == ARGV[1] { if ($0 ~ /^error scanning /) { p = $0; sub(/^error scanning /, "", p); sub(/: [^:]*$/, "", p); bad[p] = 1 } next }
+      FILENAME == ARGV[2] { if (match($0, /^[A-Za-z0-9_]+ \//)) { r = substr($0, 1, RLENGTH - 2); p = substr($0, RLENGTH); if (p in hit) hit[p] = hit[p] "," r; else hit[p] = r } next }
+      { h = $1; p = substr($0, 66); if (!(p in bad) && !(h in seen)) { seen[h] = 1; print h "\t" id "\t" ((p in hit) ? hit[p] : "-") } }
+    ' "$ERRF" "$RAWLOG" "$HMAP" 2>/dev/null
+  } | tail -n 400000 > "$CACHE.new.$$" && mv -f "$CACHE.new.$$" "$CACHE"
+fi
 cat "$ERRF" >> "$RAWLOG" 2>/dev/null; rm -f "$ERRF"
 
 if [ "$TIMEDOUT" -eq 1 ]; then
+  # no stamp update: the same files are tried again next time
+  if [ "$WHEN" = prelaunch ]; then
+    # Launching anyway would mean the game's files were never checked, and nothing would say so but a warning.
+    log ALERT "YARA scan did not finish within ${YARA_TIMEOUT}s, so the game was NOT checked. Raise 'YARA time limit' in wq-ui (YARA_TIMEOUT), or untick 'YARA scan' [output: $(basename "$RAWLOG")]"
+    exit 3
+  fi
   log WARN "YARA scan did not finish within ${YARA_TIMEOUT}s (YARA_TIMEOUT) [output: $(basename "$RAWLOG")]"
-  exit 0   # no stamp update: the same files are tried again next time
+  exit 0
 elif [ "$FATAL" -eq 1 ]; then
   ERR="$(grep -vE '^(error scanning |$)' "$RAWLOG" | grep -vE '^[A-Za-z0-9_]+ /' | head -n1)"
   # compiled rules from another yara version: rebuild the default set next time
@@ -418,26 +584,32 @@ if [ "$HITS" -gt 0 ] && [ "$YARA_LEVEL" = AUTO ]; then
       < <(python3 "$QROOT/wq-yara-info.py" "$YARA_RULES" "${UNIQR[@]}" 2>/dev/null)
   fi
   NHIGH=0; NMED=0; NINFO=0; SHOWN=0; INFONAMES=()
+  # High-risk matches are listed first: the log shows at most 20 lines, and in scan order twenty harmless
+  # "suspicious" hits could push the few high-risk ones (the reason a launch is refused) into "... and N more".
+  ORDH=(); ORDM=()
   for i in "${!HITRULES[@]}"; do
+    _r="${HITRULES[$i]}"; _t="${TIER[$_r]:-MEDIUM}"
+    case "$_t" in
+      HIGH) NHIGH=$((NHIGH + 1)); ORDH+=("$i") ;;
+      INFO) NINFO=$((NINFO + 1)); INFONAMES+=("$_r") ;;
+      *)    NMED=$((NMED + 1)); ORDM+=("$i") ;;
+    esac
+  done
+  for i in "${ORDH[@]+"${ORDH[@]}"}" "${ORDM[@]+"${ORDM[@]}"}"; do
+    [ "$SHOWN" -lt 20 ] || break
     _r="${HITRULES[$i]}"; _t="${TIER[$_r]:-MEDIUM}"; _sc="${SCORE[$_r]:--}"; _ds="${DESC[$_r]:--}"
     _detail=""; [ "$_sc" != "-" ] && _detail="score $_sc"
     [ "$_ds" != "-" ] && _detail="${_detail:+$_detail: }$_ds"
-    case "$_t" in
-      HIGH)   NHIGH=$((NHIGH + 1)); _lv=ALERT ;;
-      INFO)   NINFO=$((NINFO + 1)); INFONAMES+=("$_r"); continue ;;
-      *)      NMED=$((NMED + 1)); _lv=WARN ;;
-    esac
-    if [ "$SHOWN" -lt 20 ]; then
-      SHOWN=$((SHOWN + 1))
-      log "$_lv" "YARA: $([ "$_t" = HIGH ] && echo 'high-risk rule ')$_r${_detail:+ ($_detail)} matched ${HITFILES[$i]#"$GAMEDIR"/}"
-    fi
+    if [ "$_t" = HIGH ]; then _lv=ALERT; else _lv=WARN; fi
+    SHOWN=$((SHOWN + 1))
+    log "$_lv" "YARA: $([ "$_t" = HIGH ] && echo 'high-risk rule ')$_r${_detail:+ ($_detail)} matched ${HITFILES[$i]#"$GAMEDIR"/}"
   done
   [ $((NHIGH + NMED)) -gt "$SHOWN" ] && log WARN "YARA: ... and $((NHIGH + NMED - SHOWN)) more match(es), see $RAWLOG"
   if [ "$NINFO" -gt 0 ]; then
     log INFO "YARA: $NINFO informational match(es), no action needed: $(printf '%s\n' "${INFONAMES[@]}" | sort -u | head -n 6 | paste -sd, -)"
   fi
   if [ "$NHIGH" -gt 0 ]; then _lv=ALERT; elif [ "$NMED" -gt 0 ]; then _lv=WARN; else _lv=INFO; fi
-  log "$_lv" "YARA: $NFILES file(s) scanned: $NHIGH high-risk, $NMED suspicious, $NINFO informational match(es) in $GAMENAME. Rules fire on suspicious patterns too, so look before you trust or condemn. [output: $(basename "$RAWLOG")]"
+  log "$_lv" "YARA: $NFILES file(s) scanned: $NHIGH high-risk, $NMED suspicious, $NINFO informational match(es) in $GAMENAME. Rules fire on suspicious patterns too, so look before you trust or condemn. [output: $(basename "$RAWLOG")]${CACHED_N:+$([ "$CACHED_N" -gt 0 ] && echo " ($CACHED_N reused from the hash cache)")}"
   mv -f "$NEWSTAMP" "$STAMP"
   if [ $((NHIGH + NMED)) -gt 0 ]; then
     touch "$HITMARK"   # rescan everything until a full scan comes back clean
@@ -458,7 +630,7 @@ if [ "$HITS" -gt 0 ]; then
   exit 0
 fi
 
-log INFO "YARA: $NFILES file(s) scanned, no matches ($MODE_DESC) [output: $(basename "$RAWLOG")]"
+log INFO "YARA: $NFILES file(s) scanned, no matches ($MODE_DESC) [output: $(basename "$RAWLOG")]${CACHED_N:+$([ "$CACHED_N" -gt 0 ] && echo " ($CACHED_N reused from the hash cache)")}"
 mv -f "$NEWSTAMP" "$STAMP"
 [ "$FULL" -eq 1 ] && { touch "$FULLSTAMP"; rm -f "$HITMARK"; }
 exit 0

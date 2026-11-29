@@ -20,13 +20,14 @@ User themes: drop a `.css` file in ~/.config/wq-ui/themes/. It uses the same
 Anything below the @define-color lines is QSS for that theme. That is also the
 easy way to port a theme from another project: copy its palette into the tokens.
 
-The Pixel theme's images and font sit in theme_assets/ and are referred to as @assets/... in its QSS.
+The Pixel and Minecraft themes' images and fonts sit in theme_assets/ and are referred to as @assets/... in their QSS.
+The Minecraft theme asks for the Monocraft font (not bundled: run tools/fetch_fonts.py); it falls back gracefully without it.
 
 The palettes below are colour values taken from these open-source themes (all
 permissively licensed): Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night,
 Solarized, Rosé Pine and One Dark. Cyberpunk, Synthwave and Matrix are in the
-style of the usual neon editor themes (e.g. Synthwave '84), not copies. Anime is an
-original palette (sakura pink and sky blue on a night-sky indigo), not taken from a project.
+style of the usual neon editor themes (e.g. Synthwave '84), not copies. Minecraft
+is an original palette and artwork, not taken from a project.
 """
 from __future__ import annotations
 
@@ -87,32 +88,6 @@ QToolButton, QPushButton, QLineEdit, QComboBox, QSpinBox { border-radius: 8px; }
 QTabWidget::pane, QGroupBox { border-radius: 10px; }
 """
 
-# Anime: sakura pink + sky blue on night-sky indigo. Big soft corners, pastel gradients on the
-# primary buttons and the selected tab. Literal hex is fine here for the colours that are not tokens.
-_ANIME_QSS = """
-QToolButton, QPushButton, QLineEdit, QComboBox, QSpinBox, QMenu { border-radius: 12px; }
-QTabWidget::pane, QGroupBox { border-radius: 14px; }
-QTreeWidget, QTableWidget, QListWidget, QPlainTextEdit { border-radius: 12px; }
-QTreeWidget#gameList { border-radius: 14px; }
-QLabel#badge { border-radius: 9px; }
-QScrollBar::handle:vertical, QScrollBar::handle:horizontal { border-radius: 6px; background: #5a5791; }
-QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: @primary; }
-QTabBar::tab:selected { border-bottom: 3px solid qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @primary, stop:1 #8fd3ff); color: @primary; }
-QTabBar::tab:hover { color: #8fd3ff; }
-QToolButton:hover { border-color: #8fd3ff; background: @surface_container_high; }
-QPushButton:hover { border-color: #8fd3ff; }
-QPushButton[accent="true"] { border: 1px solid @primary;
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @primary, stop:1 #c4b0ff); }
-QPushButton[accent="true"]:hover { border-color: #ffffff; }
-QPushButton[accent="true"]:disabled { background: @surface_container_high; color: @on_surface_variant; border-color: @outline; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #8fd3ff; }
-QGroupBox::title { color: @primary; }
-QHeaderView::section { border-bottom: 2px solid @primary; color: #8fd3ff; }
-QMenu { border: 1px solid @primary; }
-QToolBar { border-bottom: 1px solid @primary; }
-QStatusBar { border-top: 1px solid @outline; }
-"""
-
 # Pixel: real pixel-art frames (theme_assets/pixel_*.png, drawn by tools/make_pixel_assets.py) as nine-slice
 # border images on buttons, group boxes and text fields, a faint dither tile behind the window, square
 # everything else, and the Pixelify Sans font (bundled, SIL OFL; wq_ui registers it at startup).
@@ -160,6 +135,83 @@ QProgressBar::chunk { background: @primary; width: 8px; margin: 1px; }
 """
 
 
+# Minecraft: a blocky dark-GUI look. Stone-bevel nine-slice buttons (black outline, light top-left bevel, dark
+# bottom-right shade, notched corners), an emerald accent button, inventory-slot fields, panels and tabs, pixel
+# tick boxes, stone tool/status bars, a deepslate window tile and a seamless pixel night landscape behind the
+# translucent panels (all in theme_assets/mc_*.png, drawn by tools/make_minecraft_assets.py), and the Monocraft
+# font. Monocraft is not bundled; `python3 tools/fetch_fonts.py` downloads it (SIL OFL). Until it is there the
+# list falls back to Pixelify Sans, then to any monospace font. Fan-style, original art, not affiliated with Mojang.
+_MINECRAFT_QSS = """
+* { font-family: "Monocraft", "Pixelify Sans", "DejaVu Sans Mono", monospace; font-size: 12px; }
+QMainWindow, QDialog { background-color: @surface; background-image: url("@assets/mc_bg.png"); }
+QWidget#central { background-color: transparent; background-image: url("@assets/mc_scene.png");
+    background-repeat: repeat-x; background-position: bottom left; }
+QToolTip { background-color: #100010; color: #ffffff; border: 2px solid #4b1a9a; border-radius: 0; padding: 3px 5px; }
+
+QToolBar { background-color: @surface_container; background-image: url("@assets/mc_bar.png"); border: 0; border-bottom: 2px solid #0b0b0d; }
+QStatusBar { background-color: @surface_container; background-image: url("@assets/mc_bar.png"); border: 0; border-top: 2px solid #0b0b0d; }
+QToolButton { border: 2px solid transparent; border-radius: 0; }
+QToolButton:hover { border-color: #ffffff; background: rgba(255,255,255,34); }
+QToolButton:pressed { background: rgba(0,0,0,90); }
+
+QPushButton { border: 6px solid transparent; border-image: url("@assets/mc_button.png") 6 6 6 6 stretch stretch;
+    border-radius: 0; background: transparent; padding: 0 6px; min-height: 14px; color: #ffffff; }
+QPushButton:hover { border-image: url("@assets/mc_button_hover.png") 6 6 6 6 stretch stretch; color: #ffffa0; }
+QPushButton:pressed { border-image: url("@assets/mc_button_pressed.png") 6 6 6 6 stretch stretch; padding-top: 2px; }
+QPushButton:disabled { border-image: url("@assets/mc_button_disabled.png") 6 6 6 6 stretch stretch; color: #8a8a92; }
+QPushButton[accent="true"], QPushButton[seg="true"]:checked { border-image: url("@assets/mc_accent.png") 6 6 6 6 stretch stretch;
+    background: transparent; color: @on_primary; }
+QPushButton[accent="true"]:hover, QPushButton[seg="true"]:checked:hover { border-image: url("@assets/mc_accent_hover.png") 6 6 6 6 stretch stretch; color: @on_primary; }
+QPushButton[accent="true"]:pressed { border-image: url("@assets/mc_accent_pressed.png") 6 6 6 6 stretch stretch; }
+QPushButton[accent="true"]:disabled { border-image: url("@assets/mc_button_disabled.png") 6 6 6 6 stretch stretch; background: transparent; color: #8a8a92; }
+QPushButton[danger="true"], QPushButton[danger="true"]:hover { color: #ff7777; }
+
+QGroupBox { border: 6px solid transparent; border-image: url("@assets/mc_panel.png") 6 6 6 6 stretch stretch; border-radius: 0;
+    margin-top: 16px; padding: 12px 4px 2px 4px; }
+QGroupBox::title { color: #ffff55; }
+QLineEdit { border: 6px solid transparent; border-image: url("@assets/mc_field.png") 6 6 6 6 stretch stretch; border-radius: 0;
+    background: transparent; padding: 0 2px; }
+QLineEdit:focus { border-image: url("@assets/mc_field_focus.png") 6 6 6 6 stretch stretch; }
+QSpinBox QLineEdit, QComboBox QLineEdit { border: 0; border-image: none; padding: 0; background: transparent; }
+QComboBox, QSpinBox { border: 2px solid; border-color: #0b0b0d #8c8c96 #8c8c96 #0b0b0d; border-radius: 0; background: rgba(13,13,16,238); }
+QComboBox:focus, QSpinBox:focus { border-color: #ffffff; }
+
+QTabWidget::pane { border: 2px solid #0b0b0d; border-radius: 0; background: rgba(37,37,43,222); top: -2px; }
+QTabBar::tab { border: 4px solid transparent; border-image: url("@assets/mc_tab.png") 4 4 4 4 stretch stretch;
+    background: transparent; padding: 2px 8px; margin-right: 2px; color: #aaaaaa; }
+QTabBar::tab:hover { border-image: url("@assets/mc_tab_hover.png") 4 4 4 4 stretch stretch; color: #ffffff; }
+QTabBar::tab:selected { border-image: url("@assets/mc_tab_selected.png") 4 4 4 4 stretch stretch; color: #ffff55; }
+
+QTreeWidget, QTableWidget, QListWidget, QPlainTextEdit { border: 2px solid; border-color: #0b0b0d #6f6f78 #6f6f78 #0b0b0d;
+    border-radius: 0; background: rgba(18,18,22,228); }
+QTreeWidget#gameList { border-radius: 0; }
+QTreeWidget::item:hover, QTableWidget::item:hover, QListWidget::item:hover { background: rgba(255,255,255,30); }
+QPlainTextEdit#console, QPlainTextEdit#alerts { font-family: "Monocraft", "DejaVu Sans Mono", monospace; font-size: 11px; }
+QHeaderView::section { background: #3a3a41; color: #ffff55; border: 2px solid; border-color: #6f6f78 #0b0b0d #0b0b0d #6f6f78; }
+QMenu { background: #100010; border: 2px solid #4b1a9a; border-radius: 0; }
+QMenu::item { border-radius: 0; }
+QMenu::item:selected { background: #3b3b4f; color: #ffffa0; }
+QLabel#badge, QLabel#banner { border-radius: 0; border-width: 2px; }
+
+QCheckBox::indicator { image: url("@assets/mc_check_off.png"); }
+QCheckBox::indicator:hover { image: url("@assets/mc_check_off_hover.png"); }
+QCheckBox::indicator:checked { image: url("@assets/mc_check_on.png"); }
+QCheckBox::indicator:checked:hover { image: url("@assets/mc_check_on_hover.png"); }
+QCheckBox::indicator:indeterminate { image: url("@assets/mc_check_part.png"); }
+QCheckBox::indicator:disabled { image: url("@assets/mc_check_off_dis.png"); }
+QCheckBox::indicator:checked:disabled { image: url("@assets/mc_check_on_dis.png"); }
+QCheckBox::indicator:indeterminate:disabled { image: url("@assets/mc_check_part_dis.png"); }
+
+QScrollBar:vertical { background: #101013; width: 14px; }
+QScrollBar:horizontal { background: #101013; height: 14px; }
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: transparent; border: 4px solid transparent; border-radius: 0; margin: 1px;
+    border-image: url("@assets/mc_scroll.png") 4 4 4 4 stretch stretch; }
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { border-image: url("@assets/mc_scroll_hover.png") 4 4 4 4 stretch stretch; }
+QProgressBar { border: 2px solid; border-color: #0b0b0d #8c8c96 #8c8c96 #0b0b0d; border-radius: 0; background: #0d0d10; text-align: center; color: #ffffff; }
+QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #b6ff8a, stop:0.5 #6fe34a, stop:1 #3f9e2f); width: 6px; margin: 1px; }
+"""
+
+
 def _neon(extra_accent: str) -> str:
     # accent2 is only a helper token for _NEON_QSS; themes pass their second neon colour
     return _NEON_QSS.replace("@accent2", extra_accent)
@@ -185,18 +237,18 @@ THEME_LIST: list[Theme] = [
        on_surface="#9dffb8", on_surface_variant="#3fa062", primary="#00ff66", on_primary="#001a08",
        outline="#0f4a24", error="#ff5555", ok="#00ff66", warn="#d7ff3a",
        indicator_border="#1f7a3f"),
-    _t("anime", "Anime", "dark", "original: sakura pink and sky blue on a night-sky indigo",
-       qss=_ANIME_QSS,
-       surface="#1b1a2e", surface_container="#23213b", surface_container_high="#2f2d50",
-       on_surface="#f6effb", on_surface_variant="#b0aad6", primary="#ff9ecf", on_primary="#2b0f20",
-       outline="#48457a", error="#ff7096", ok="#8ff0c8", warn="#ffd98e",
-       indicator_border="#7370ad"),
     _t("pixel", "Pixel", "dark", "original: night-violet and amber, pixel-art frames, Pixelify Sans (SIL OFL)",
        qss=_PIXEL_QSS,
        surface="#1a1428", surface_container="#251f3d", surface_container_high="#342c55",
        on_surface="#efeaff", on_surface_variant="#a29bcb", primary="#ffb02e", on_primary="#1a1428",
        outline="#5b5486", error="#ff5d6c", ok="#6ee05a", warn="#ffe066",
        indicator_border="#7d76b0"),
+    _t("minecraft", "Minecraft", "dark", "original: blocky stone-GUI look, Monocraft font (SIL OFL, fetch with tools/fetch_fonts.py); fan style, not affiliated with Mojang",
+       qss=_MINECRAFT_QSS,
+       surface="#1d1d22", surface_container="#26262c", surface_container_high="#35353c",
+       on_surface="#f0f0f0", on_surface_variant="#aaaaaa", primary="#6fe34a", on_primary="#0a2a08",
+       outline="#55555c", error="#ff5555", ok="#55ff55", warn="#ffaa00",
+       indicator_border="#8c8c96"),
     _t("dracula", "Dracula", "dark", "Dracula (draculatheme.com, MIT)",
        surface="#282a36", surface_container="#21222c", surface_container_high="#343746",
        on_surface="#f8f8f2", on_surface_variant="#a3acd1", primary="#bd93f9", on_primary="#1e1b2e",

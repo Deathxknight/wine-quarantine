@@ -286,4 +286,23 @@ out="$(PRESCAN_CAPA=0 PRESCAN_DIE=0 python3 "$Q/wq-prescan.py" "$Q/bl2" --start 
 mkgame bl3; mkpe_min "$Q/bl3/game/a.exe"; head -c 100000 /dev/urandom >> "$Q/bl3/game/a.exe"
 out="$(PRESCAN_CAPA=0 PRESCAN_DIE=0 python3 "$Q/wq-prescan.py" "$Q/bl3" --start a.exe 2>&1)"; hasnt "blob: a small random overlay is not reported" 'big_blob' "$out"
 
+# a scan that runs out of time before a launch must not pass silently: the game was never checked
+TS="$T/slowbin"; mkdir -p "$TS"
+cat > "$TS/yara" << 'EOS'
+#!/bin/bash
+[ "${1:-}" = "--version" ] && { echo "4.5.0-stub"; exit 0; }
+sleep 20
+EOS
+cp "$ST/yarac" "$TS/yarac"; chmod +x "$TS/yara" "$TS/yarac"
+mkgame slowg; echo hello > "$Q/slowg/game/a.exe"
+env PATH="$TS:$PATH" YARA_RULES="$RULES" YARA_SANDBOX=0 YARA_TIMEOUT=1 "$Q/wq-yara.sh" slowg --when prelaunch > "$T/slow.out" 2>&1; rc=$?; out="$(sed 's/\x1b\[[0-9;]*m//g' "$T/slow.out")"
+eq "prelaunch timeout refuses the launch (exit 3)" 3 "$rc"; has "prelaunch timeout is an ALERT that says nothing was checked" 'ALERT.*did NOT check|ALERT.*was NOT checked' "$out"
+env PATH="$TS:$PATH" YARA_RULES="$RULES" YARA_SANDBOX=0 YARA_TIMEOUT=1 "$Q/wq-yara.sh" slowg --when run > "$T/slow.out" 2>&1; rc=$?; out="$(sed 's/\x1b\[[0-9;]*m//g' "$T/slow.out")"
+eq "after a run a timeout is only a warning" 0 "$rc"; has "...and says so" 'WARN.*did not finish within 1s' "$out"
+# game.conf limits and threads reach yara
+mkgame lim; echo hello > "$Q/lim/game/a.exe"; printf 'EXE=a.exe\nYARA_TIMEOUT=77\nYARA_MAX_FILESIZE_MB=abc\n' > "$Q/lim/game.conf"
+rm -f "$ST/yara-args.log"; out="$(yy lim --when prelaunch)"
+has "bad YARA_MAX_FILESIZE_MB in game.conf is reported" "ignoring YARA_MAX_FILESIZE_MB='abc'" "$out"
+has "yara is started with -p (threads)" ' -p [1-4] ' "$(cat "$ST/yara-args.log" 2>/dev/null)"
+
 echo; echo "$PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

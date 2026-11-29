@@ -63,6 +63,31 @@ log() {
   esac
 }
 
+# relay_progress <pid> <file>: while the static checker (wq-prescan.py) runs, turn the PROGRESS lines it writes to <file>
+# into the status file wq-ui's progress bar reads, and log one line per capa file it starts on. capa takes minutes
+# per file, and the checker's real output is only read once it exits, so without this the log is silent that long.
+# Whatever comes out of the checker is only used if it has exactly the expected shape: it runs on the game's files.
+relay_progress() {
+  local pid="$1" pf="$2" line tag phase done_ total label istart limit key="" prev=""
+  while kill -0 "$pid" 2>/dev/null; do
+    line="$(grep -a '^PROGRESS'$'\t' "$pf" 2>/dev/null | tail -n 1)"
+    if [ -n "$line" ] && [ "$line" != "$prev" ]; then
+      prev="$line"
+      IFS=$'\t' read -r tag phase done_ total label istart limit <<< "$line"
+      if [[ "$phase" =~ ^(static|capa|die)$ ]] && [[ "$done_" =~ ^[0-9]{1,6}$ ]] && [[ "$total" =~ ^[0-9]{1,6}$ ]] \
+         && [[ "${istart:-x}" =~ ^[0-9]{1,12}$ ]] && [[ "${limit:-x}" =~ ^[0-9]{1,7}$ ]]; then
+        wq_progress "$LOGDIR" "$phase" "$((10#$done_))" "$((10#$total))" "$label" "$((10#$istart))" "$((10#$limit))"
+        # one log line per file started (not for the "finished" line, which has no item running)
+        if [ "$phase" != static ] && [ "$((10#$istart))" -gt 0 ] && [ "$key" != "$phase:$done_" ]; then
+          key="$phase:$done_"
+          log INFO "Scan progress: $phase: $label, up to $((10#$limit))s"
+        fi
+      fi
+    fi
+    sleep 1
+  done
+}
+
 ALLOW=0
 if [ "${WQ_PRESCAN_ALLOW:-0}" = 1 ] || [ "$(conf_get PRESCAN_ALLOW 0)" = 1 ]; then ALLOW=1; fi
 BLOCK_SCORE="${PRESCAN_BLOCK_SCORE:-5}"
@@ -70,6 +95,7 @@ DB_BLOCK_DAYS="${PRESCAN_DB_BLOCK_DAYS:-14}"
 REASONS=()
 
 echo "wq: pre-launch scan of $GAMENAME ..."
+trap 'wq_progress_end "$LOGDIR"' EXIT   # a refused launch or an error must not leave the progress bar behind
 
 source "$QROOT/lib-runtime.sh" || { echo "wq-prescan: cannot load $QROOT/lib-runtime.sh" >&2; exit 2; }
 
@@ -122,6 +148,23 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$QROOT/wq-prescan.py" ]; then
   # the helper jail (lib-firejail.sh): no network, no sockets, home and launcher read-only. PRESCAN_SANDBOX=0
   # turns that off. If the jail cannot be set up, the external analyzers are switched off instead of running
   # them on the host; the built-in checks still run.
+  # capa limits, per game (game.conf CAPA_TIMEOUT = seconds per file, CAPA_MAX_MB = biggest file given to capa, 0 = no
+  # limit; the "Scan limits" box in wq-ui). Empty keeps the built-in value, a bad value is ignored with a warning.
+  _pnum() {   # <game.conf key> <env var> <min> <max>
+    local v; v="$(conf_get "$1" "")"; [ -n "$v" ] || return 0
+    if [[ "$v" =~ ^[0-9]{1,7}$ ]] && [ "$((10#$v))" -ge "$3" ] && [ "$((10#$v))" -le "$4" ]; then export "$2=$((10#$v))"
+    else log WARN "Pre-launch: ignoring $1='$v' (a whole number from $3 to $4 is expected), using the default"; fi
+  }
+  _pnum CAPA_TIMEOUT PRESCAN_CAPA_TIMEOUT 1 86400
+  _pnum CAPA_MAX_MB PRESCAN_CAPA_MAX_MB 0 1000000
+  _pnum CAPA_WORKERS PRESCAN_EXTERNAL_WORKERS 1 16   # capa runs at once (empty = auto: half the cores, at most 4, one per ~1.5 GB free RAM)
+  if [ "${PRESCAN_CAPA_TIMEOUT:-0}" -gt "${PRESCAN_EXTERNAL_TIMEOUT:-120}" ] 2>/dev/null; then
+    # A longer per-file limit is useless if the total capa budget or the hard stop run out first: raise them to fit
+    # (never lower them). capa runs after the static checks, so the hard stop covers both.
+    _b="${PRESCAN_EXTERNAL_BUDGET:-180}"; [ "$_b" -ge $((2 * PRESCAN_CAPA_TIMEOUT)) ] 2>/dev/null || _b=$((2 * PRESCAN_CAPA_TIMEOUT))
+    _h="${PRESCAN_HARD_TIMEOUT:-300}";     [ "$_h" -ge $((${PRESCAN_TIME_CAP:-60} + _b + 60)) ] 2>/dev/null || _h=$((${PRESCAN_TIME_CAP:-60} + _b + 60))
+    export PRESCAN_EXTERNAL_BUDGET="$_b" PRESCAN_HARD_TIMEOUT="$_h"
+  fi
   PSJ=()
   if [ "${PRESCAN_SANDBOX:-1}" = 1 ]; then
     if wq_helper_jail --ro "$GAMEDIR"; then
@@ -134,14 +177,27 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$QROOT/wq-prescan.py" ]; then
   # The checker's output goes to a file, not straight into the loop: a process substitution hides its exit
   # status, and a checker that crashed or hung used to look exactly like a clean game (no SCORE line = score 0).
   # Now no SCORE line, a non-zero exit or the wall-clock limit below refuses the launch.
-  PS_OUT="$(mktemp)"; PS_RC=0; GOT_SCORE=0; PS_ERR=""
+  PS_OUT="$(mktemp)"; PS_PROG="$(mktemp)"; PS_RC=0; GOT_SCORE=0; PS_ERR=""
   PS_TIMEOUT=()
   command -v timeout >/dev/null 2>&1 && PS_TIMEOUT=(timeout --kill-after=10 "${PRESCAN_HARD_TIMEOUT:-300}")
-  PRESCAN_TIME_CAP="${PRESCAN_TIME_CAP:-60}" XDG_CACHE_HOME=/tmp/.wq-cache PYTHONDONTWRITEBYTECODE=1 \
+  # In the background, so progress can be reported while it runs (stderr carries only its PROGRESS lines, see relay_progress).
+  wq_progress "$LOGDIR" static 0 0 "checking the files in game/"
+  PRESCAN_TIME_CAP="${PRESCAN_TIME_CAP:-60}" PRESCAN_CAPA_CACHE="${CAPA_HASH_CACHE:-1}" XDG_CACHE_HOME=/tmp/.wq-cache PYTHONDONTWRITEBYTECODE=1 \
     "${PSJ[@]+"${PSJ[@]}"}" "${PS_TIMEOUT[@]+"${PS_TIMEOUT[@]}"}" python3 "$QROOT/wq-prescan.py" "$GAMEDIR" --start "$START" \
-    >"$PS_OUT" 2>/dev/null || PS_RC=$?
+    >"$PS_OUT" 2>"$PS_PROG" &
+  PS_PID=$!
+  relay_progress "$PS_PID" "$PS_PROG"
+  wait "$PS_PID" || PS_RC=$?
+  rm -f "$PS_PROG"
+  CCACHE=()
   while IFS=$'\t' read -r tag a b c; do
     case "$tag" in
+      # capa results to remember (<game>/.capa-cache): the checker runs in a read-only jail, so the host writes them,
+      # and only records of exactly the expected shape: sha256, identity, ok|timeout, seconds, one line of JSON
+      CAPACACHE) if [ "${#CCACHE[@]}" -lt 200 ] && [[ "$a" =~ ^[0-9a-f]{64}$ ]] && [[ "$b" =~ ^[0-9a-f]{32}$ ]] \
+                    && [ "${#c}" -le 30000 ] && [[ "$c" =~ ^(ok|timeout)\ ([0-9]{1,7})\ (\{.*\})$ ]]; then
+                   CCACHE+=("$a"$'\t'"$b"$'\t'"${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}")
+                 fi ;;
       FINDING) log WARN "Pre-launch: $c (+$b)" ;;
       INFO)    case "$a" in *"NO result"*) log WARN "Pre-launch: $a" ;; *) log INFO "Pre-launch: $a" ;; esac ;;
       SCORE)   SCORE="$a"; KINDS="$b"; GOT_SCORE=1 ;;
@@ -149,6 +205,12 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$QROOT/wq-prescan.py" ]; then
     esac
   done < "$PS_OUT"
   rm -f "$PS_OUT"
+  if [ "${#CCACHE[@]}" -gt 0 ] && [ "${CAPA_HASH_CACHE:-1}" = 1 ]; then
+    _cf="$GAMEDIR/.capa-cache"
+    printf '%s\n' "${CCACHE[@]}" >> "$_cf" 2>/dev/null
+    # old entries (other capa or rules) are dead weight: keep the newest 4000
+    if [ "$(wc -l < "$_cf" 2>/dev/null || echo 0)" -gt 6000 ]; then tail -n 4000 "$_cf" > "$_cf.new" && mv -f "$_cf.new" "$_cf"; fi
+  fi
   if [ "$PS_RC" -ne 0 ] || [ "$GOT_SCORE" -ne 1 ]; then
     case "$PS_RC" in 124|137) PS_WHY="timed out after ${PRESCAN_HARD_TIMEOUT:-300}s" ;; *) PS_WHY="exit $PS_RC${PS_ERR:+, $PS_ERR}" ;; esac
     [ "$GOT_SCORE" -eq 1 ] || PS_WHY="$PS_WHY, no result"
@@ -183,6 +245,8 @@ if [ -x "$QROOT/wq-yara.sh" ]; then
   [ "$yrc" -eq 1 ] && REASONS+=("YARA rule match(es) in the game folder")
   [ "$yrc" -eq 3 ] && REASONS+=("YARA scan is switched on but cannot run (see the log; install yara, or untick 'YARA scan')")
 fi
+
+wq_progress_end "$LOGDIR"
 
 # verdict
 if [ "${#REASONS[@]}" -eq 0 ]; then

@@ -62,6 +62,9 @@ REQUIRED_BINS=(firejail inotifywait python3)
 : "${YARA_FULL_EVERY_DAYS:=7}"         # incremental scans look at changed files; do a full one this often
 : "${YARA_MAX_FILESIZE_MB:=200}"       # larger files are skipped
 : "${YARA_TIMEOUT:=300}"               # seconds before a scan is cut off
+: "${YARA_HASH_CACHE:=1}"             # 1 = a file already scanned with the same rules (same SHA-256) is not scanned again; its matches are replayed from <game>/.yara-cache
+: "${CAPA_HASH_CACHE:=1}"             # 1 = capa results (and capa time-outs) are remembered per file hash in <game>/.capa-cache
+: "${YARA_PROGRESS_CHUNKS:=16}"      # the scan runs in this many pieces so the progress bar in wq-ui moves (each piece costs one more yara start); 1 = a single run, no bar
 : "${YARA_SANDBOX:=1}"                 # run yara inside a no-network firejail
 : "${YARA_EXCLUDE_REGEX=/prefix/(system|user|userdef)\.reg(\.old)?$}"   # extended regex, matching paths are not scanned. Default skips Wine's text registry files (PE rules such as Surtr hit them; reg-diff.sh covers the registry). Set to "" in config.local.sh to scan them
 # capa (behaviour rules from third_party/capa-rules) is run by wq-prescan.py when the capa program is
@@ -69,6 +72,16 @@ REQUIRED_BINS=(firejail inotifywait python3)
 ALERT_TERMINAL="${ALERT_TERMINAL:-}"
 
 POLL_INTERVAL="${POLL_INTERVAL:-2}"   # a process is only inspected once seen on two polls, so this is the shortest life it can be caught in x2
+# Runtime checks for Windows games (wq-livewatch.py): dropped files in AppData/Temp/ProgramData, executables loaded from a
+# temporary folder, registry persistence (Run keys, IFEO, AppInit_DLLs ...), and a fast look (3x a second) for the
+# suspicious programs of SUSPICIOUS_PROCS that start and exit between two regular polls. Only clear persistence signals
+# are ALERT (they stop the sandbox); the rest are WARN. Per game in game.conf: LIVEWATCH=0|1,
+# LIVEWATCH_CHECKS=drops,modules,registry,procs, LIVEWATCH_PROCS=warn|alert|off, LIVEWATCH_SCORE=0|1
+LIVEWATCH="${LIVEWATCH:-1}"
+LIVEWATCH_CHECKS="${LIVEWATCH_CHECKS:-drops,modules,registry,procs}"
+LIVEWATCH_PROCS="${LIVEWATCH_PROCS:-warn}"         # what the fast process check does on a hit. alert = stop the sandbox, as the regular poll does for a process it sees twice
+LIVEWATCH_SCORE="${LIVEWATCH_SCORE:-1}"            # 1 = findings add points (ALERT 5, others 1-2, each kind once) that the next pre-launch scan reads from logs/.run-score
+LIVEWATCH_INTERVAL="${LIVEWATCH_INTERVAL:-3}"      # seconds between loaded-module and registry checks
 # native games also run verify-sandbox.sh (generic checks) inside the jail before the game starts.
 # 0 turns it off, e.g. if a check blocks a setup that is fine; the inline preflight still runs.
 NATIVE_VERIFY="${NATIVE_VERIFY:-1}"
@@ -88,6 +101,88 @@ LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
 # needs XDG_RUNTIME_DIR, and XDG_SESSION_TYPE is forced to x11 by firejail itself. Set
 # WQ_ENV_SESSION_RE="" in config.local.sh to keep them.
 : "${WQ_ENV_SESSION_RE=^(HYPRLAND_|UWSM_|MANAGERPID$|MANAGERPIDFDID$|SYSTEMD_EXEC_PID$|INVOCATION_ID$|MEMORY_PRESSURE_|JOURNAL_STREAM$)}"
+
+# ======================================================================================================
+# EVERY OTHER SETTING, in one place.  Everything below is commented out and shows the built-in default.
+#
+# How to use: copy a line into config.local.sh (next to this file, survives updates) or remove the '#'
+# here, and change the value. Lines are written as `export NAME=value` so that the Python helpers
+# (wq-prescan.py, wq_indicators.py, wq-yara-update.py) see them too. 1 = on, 0 = off unless it says
+# otherwise. Settings already listed above (CLAM_*, YARA_*, LIVEWATCH*, POLL_INTERVAL, ...) are not
+# repeated here. A per-game value in game.conf (or wq-ui) always beats a global one.
+# ======================================================================================================
+
+# --- Pre-launch scan (wq-prescan.sh / wq-prescan.py) -----------------------------------------------
+# export WQ_PRESCAN=1                    # 0 = skip the whole pre-launch scan for every game
+# export WQ_PRESCAN_ALLOW=0              # 1 = log everything but never refuse a launch (per game: PRESCAN_ALLOW=1)
+# export PRESCAN_BLOCK_SCORE=5           # the launch is refused at this many points
+# export PRESCAN_DB_BLOCK_DAYS=14        # refuse when the ClamAV signature database is older than this many days
+# export PRESCAN_TIME_CAP=60             # seconds for the static walk over game/ (capa/diec have their own budget)
+# export PRESCAN_HARD_TIMEOUT=300        # seconds before the whole scan is killed (raised automatically for a long CAPA_TIMEOUT)
+# export PRESCAN_SANDBOX=1               # run the scanner inside the no-network helper jail; 0 = on the host (not advised)
+# export PRESCAN_ELF_SKIP=               # extra regex of Linux library names the ELF string check should skip
+# export PRESCAN_STRINGS_MAX_MB=32       # biggest file the string/indicator check reads
+# export PRESCAN_STRINGS_BUDGET_MB=256   # total MB the string check may read per launch
+
+# --- capa and Detect It Easy (run after the static walk, start exe first) --------------------------
+# export PRESCAN_CAPA=auto               # auto = use capa when installed, 0 = never
+# export PRESCAN_CAPA_BIN=               # full path to capa (empty = capa from PATH)
+# export PRESCAN_CAPA_RULES=             # capa rules folder (empty = third_party/capa-rules)
+# export PRESCAN_CAPA_SIGS=              # capa signatures folder (empty = third_party/capa-sigs)
+# export PRESCAN_CAPA_ARGS=              # extra arguments for capa, e.g. "-v"
+# export PRESCAN_DIE=auto                # Detect It Easy (diec) for packer detection: auto / 0
+# export PRESCAN_DIE_BIN=                # full path to diec (empty = from PATH)
+# export PRESCAN_EXTERNAL_MAX=10         # most files capa/diec look at per launch (cached answers do not count)
+# export PRESCAN_EXTERNAL_BUDGET=180     # seconds of real time all capa/diec work may take per launch
+# export PRESCAN_EXTERNAL_TIMEOUT=120    # seconds per file
+# export PRESCAN_EXTERNAL_WORKERS=auto   # files analysed at once: a number (1-16) or auto = half the CPU cores,
+#                                        #   at most 4, one per ~1.5 GB of free RAM. 1 = one at a time
+# export PRESCAN_CAPA_TIMEOUT=           # seconds per file for capa only (empty = PRESCAN_EXTERNAL_TIMEOUT)
+# export PRESCAN_CAPA_MAX_MB=30          # biggest file given to capa (0 = no limit)
+# (the result cache is CAPA_HASH_CACHE above)
+
+# --- YARA extras (wq-yara.sh, see the YARA_* block above for the rest) ------------------------------
+# export YARA_THREADS=auto               # yara -p threads: a number (1-99) or auto = CPU count, at most 4
+# export YARA_BIN=yara                   # the yara program
+# export YARAC=yarac                     # the yarac program (compiles the bundled rules)
+# export YARA_FEED_TIER=INFO             # severity of an unscored rule from the YARAhub feed: INFO, MEDIUM or HIGH
+# (YARA_SCAN=0 for one game goes in game.conf)
+
+# --- ClamAV extras ---------------------------------------------------------------------------------
+# export CLAM_EXTRA_ARGS="--alert-encrypted-archive=yes --detect-pua=yes"   # extra clamscan options; "" = none
+# export CLAM_SCAN_WINE_RUNTIME=0        # 1 = also scan the Wine runtime files made by the first-run bootstrap (slow)
+
+# --- Launching and the sandbox ---------------------------------------------------------------------
+# export WQ_XEPHYR_SIZE=                 # size of the private X server, e.g. 1920x1080 (FJ_XEPHYR_SIZE in the profile sets it)
+# export WQ_WINE_DESKTOP=                # WxH = run Wine in a virtual desktop of this size, 0 = never
+# export WQ_XALIA=0                      # 1 = leave Proton's Xalia (gamepad UI helper) on
+# export WQ_PROTONFIXES=0                # 1 = leave umu-protonfixes on (off by default, it only adds log noise)
+# export WQ_HELPER_JAIL_STRICT=0         # 1 = refuse to run helpers (scanners, extractors) when the hardened jail is
+#                                        #   unavailable, instead of falling back to a plain jail
+# export WQ_NOGROUPS_STRICT=1            # 0 = a missing --nogroups effect (NVIDIA) is reported as DEGRADED, not a refusal
+# export WQ_EXTRACT_SANDBOX=1            # archive extraction runs in the jail; 0 = on the host (not advised)
+# export WQ_EXTRACT_TIMEOUT=02:00:00     # longest an extraction may take (hh:mm:ss)
+# export WQ_XRAY_BASELINE=1              # 0 = do not take the X-Ray file baseline before the first scan
+# export MONITOR_KILL=1                  # 0 = alerts are logged but do not stop the sandbox (per game or in profile.defaults.conf)
+
+# --- Install and display ---------------------------------------------------------------------------
+# export WQ_ALLOW_UNVERIFIED_DOWNLOAD=0  # 1 = install.sh may use a download it cannot verify with a hash
+# export WQ_FORCE_COLOR=                 # 1 = coloured monitor output even when not on a terminal (NO_COLOR=1 turns colour off)
+# export WQ_NO_MENU=0                    # 1 = wq-ui does not add its application-menu entry
+# export WQ_DEBUG_DISPLAY=0              # 1 = Proton/Wine display debug log in game/ (for "no displays" problems)
+# export WQ_VERIFY_SKIP_EXTRA=           # comma list of verify-sandbox.sh checks to skip (escape hatch, weakens the check)
+
+# --- Per game, NOT here ----------------------------------------------------------------------------
+# These are read from <game>/game.conf, or from profile.defaults.conf for every game that does not set
+# them, and are edited in wq-ui (Protection / Scan limits). Putting them in this file has no effect.
+#   FJ_*                 every sandbox switch (FJ_NET, FJ_GAME_RO, FJ_MEMFD, FJ_MDWX, FJ_XEPHYR, ...), plus the
+#                        values FJ_MEMORY_MAX, FJ_TASKS_MAX, FJ_NET_IFACE, FJ_NET_DNS_SERVER, FJ_SECCOMP_EXTRA,
+#                        FJ_XEPHYR_SIZE, FJ_EXTRA_ARGS. The full list with explanations is the header of wq-ui/profile.sh.
+#   PRESCAN=0|1          pre-launch scan on/off          PRESCAN_ALLOW=0|1   never refuse, only log
+#   YARA_SCAN=0|1        YARA on/off                     CAPA_SCAN=0|1       capa on/off
+#   CLAM_SCAN=0|1        ClamAV after runs               MONITOR_KILL=0|1    alerts stop the sandbox
+#   YARA_TIMEOUT, YARA_MAX_FILESIZE_MB, CAPA_TIMEOUT, CAPA_MAX_MB, CAPA_WORKERS    scan limits for this game
+#   LIVEWATCH, LIVEWATCH_CHECKS, LIVEWATCH_PROCS, LIVEWATCH_SCORE                  runtime checks for this game
 
 # wq_clean_text / wq_clean_stream live in lib-clean.sh so that scripts which must not load all of config.sh can use them
 # shellcheck source=lib-clean.sh
@@ -446,3 +541,26 @@ wq_post_scan() {
   [ -n "${ALERTLOG:-}" ] && printf '[%s] [WARN] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >> "$ALERTLOG"
   return 0
 }
+
+# Live status of a running scan, for the progress bar in wq-ui's Monitor tab. capa and YARA can run for minutes
+# without printing a line, so the log looks stuck: this says what they are doing and how far along they are.
+#   wq_progress <logdir> <phase> <done> <total> <label> [item_start_epoch [item_limit_seconds]]
+#   wq_progress_end <logdir>
+# One tab-separated line in <logdir>/.scan-progress, replaced as a whole on every update:
+#   v1  phase  done  total  label  phase_start  item_start  item_limit  pid
+# phase is static|capa|die|yara. done/total are in any unit (total 0 = unknown, the bar just shows activity).
+# item_start/item_limit are for one slow item (a capa file), so the bar can move while it runs. pid is the
+# writing script: wq-ui hides the bar once that process is gone, so a killed scan cannot leave it stuck.
+# The label can hold file names the game chose: it is cleaned here, and wq-ui shows it as plain text.
+wq_progress() {
+  local dir="$1" phase="$2" done_="${3:-0}" total="${4:-0}" label="${5:-}" istart="${6:-0}" limit="${7:-0}" now n
+  [ -d "$dir" ] || return 0
+  now="$(date +%s)"
+  for n in done_ total istart limit; do [[ "${!n}" =~ ^[0-9]{1,18}$ ]] || printf -v "$n" '%s' 0; done
+  if [ "${_WQP_PHASE:-}" != "$phase" ]; then _WQP_PHASE="$phase"; _WQP_T0="$now"; fi
+  label="$(wq_clean_text "$label")"; label="${label//[$'\t\r\n']/ }"; label="${label:0:120}"
+  printf 'v1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$phase" "$done_" "$total" "${label:--}" "$_WQP_T0" "$istart" "$limit" "$$" \
+    > "$dir/.scan-progress.$$" 2>/dev/null && mv -f "$dir/.scan-progress.$$" "$dir/.scan-progress" 2>/dev/null
+  return 0
+}
+wq_progress_end() { rm -f "$1/.scan-progress" "$1/.scan-progress.$$" 2>/dev/null; _WQP_PHASE=""; return 0; }

@@ -63,7 +63,8 @@ out="$(sum 90)"
 has "failed verify with exit 90 is LAUNCH BLOCKED, not CLEAN" 'VERDICT: LAUNCH BLOCKED' "$out"
 has "the failing check is shown" 'Seccomp=0' "$out"
 hasnt "never CLEAN when the game did not run" 'VERDICT: CLEAN' "$out"
-has "exit 90 without the marker is just a game exit code" 'VERDICT: CLEAN' "$(rm "$G"/logs/launch-*.log; sum 90)"
+# (the alerts above flagged this game, so it is tainted now: clear that, this check is about the exit code)
+has "exit 90 without the marker is just a game exit code" 'VERDICT: CLEAN' "$(rm "$G"/logs/launch-*.log "$G"/logs/.tainted; sum 90)"
 echo 'wq: aborting launch' > "$G/logs/launch-20261018-000001.log"
 has "native preflight abort (97)" 'LAUNCH BLOCKED' "$(sum 97)"
 rm -f "$G"/logs/launch-*.log
