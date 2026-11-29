@@ -20,10 +20,13 @@ import shutil
 import signal
 import struct
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import sys
 import tempfile
 import time
 import glob
+import hashlib
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -117,7 +120,7 @@ if os.environ.get("PRESCAN_ELF_SKIP"):
     except re.error:
         pass
 
-capa_stats = {"ok": 0, "fail": 0, "timeout": 0, "big": 0, "why": "", "names": set(), "ns": Counter()}
+capa_stats = {"cached": 0, "ok": 0, "fail": 0, "timeout": 0, "big": 0, "unreached": 0, "why": "", "names": set(), "ns": Counter()}
 findings = {}
 counts = Counter()
 
@@ -254,19 +257,48 @@ def check_pe(rel, info):
     if info["hot"] and not info["dotnet"]:
         add("packed_entropy", "%s (entropy %.1f in %s)" % (rel, info["hot"][0][1], info["hot"][0][0]))
     if info["dotnet"]:
-        add("dotnet_framework", rel)
+        # a Unity game's <name>_Data/Managed/*.dll run on the game's own bundled Mono, never on Wine's, so the
+        # "Wine's Mono may not run it" note is wrong there (and was 160+ lines of noise for every Unity game)
+        if not UNITY_MANAGED.search(rel.replace("\\", "/")):
+            add("dotnet_framework", rel)
         if info["hot"]:
             add("dotnet_protected", "%s (entropy %.1f in %s)" % (rel, info["hot"][0][1], info["hot"][0][0]))
     if info.get("blob"):
         add("big_blob", "%s (%.1f MiB, entropy %.1f)" % (rel, info["blob"][0] / 1048576, info["blob"][1]))
+    flagged = bool(names & (PACKER_UPX | PACKER_PROTECT) or (info["hot"] and not info["dotnet"]) or info.get("blob"))
     for kind, text in ind.pe_structure_flags(info.get("secinfo") or [], info.get("entry", 0), info["imports"],
                                              info["dotnet"], info.get("size", 0)).items():
         add(kind, "%s (%s)" % (rel, text))
+        flagged = True
     imp = info["imports"]
     if "writeprocessmemory" in imp and len(imp & INJECT) >= 3:
         add("inject", rel)
+        flagged = True
     if imp & DOWNLOAD and imp & RUNS_PROGRAM:
         add("dropper", rel)
+        flagged = True
+    return flagged
+
+
+UNITY_MANAGED = re.compile(r"_Data/Managed/", re.I)
+REDIST_DIR = re.compile(r"(?:^|/)(?:_?commonredist|redist\w*|directx|vcredist\w*|dotnet\w*|support)(?:/|$)", re.I)
+
+
+def capa_prio(rel, info, is_start, ext, flagged):
+    """Queue order for capa / DIE (lower first; the queue is then sorted smallest file first). It used to be
+    start exe, other .exe, then everything else by size, so the 160-odd tiny managed .NET assemblies of a Unity game
+    (capa can say little about them) took the file slots before the native DLLs and a packed steam_api64.dll was never
+    looked at. Now: start exe, then anything that already looked packed/unpacking/injecting, then ordinary programs,
+    then redistributable installers, and managed assemblies last."""
+    if is_start:
+        return 0
+    if flagged:
+        return 1
+    if info.get("dotnet"):
+        return 4
+    if REDIST_DIR.search(rel.replace("\\", "/")):
+        return 3
+    return 1 if ext == ".exe" else 2
 
 
 def check_strings(path, rel, size, want_embedded=False):
@@ -309,28 +341,43 @@ def check_script(path, rel):
 def check_yara_logs(gamedir):
     """Read all recent YARA logs and add scores for matched rules."""
     logs = glob.glob(os.path.join(gamedir, "logs", "yara-*.log"))
+    # Only the newest scan counts. Every older log is kept for 30 days, and a match in one of them (a file you have
+    # since removed, a rule that was since fixed) used to keep adding points to every later launch.
+    logs = sorted(logs, key=lambda p: (os.path.getmtime(p), p))[-1:] if logs else []
     if not logs:
         return
     found_vm = False
     found_enc = False
     found_ransom = False
+    # The raw log lists every match, including rules the user put in yara-ignore*.txt, and used to be searched as one
+    # big string, so an ignored rule (or a file whose NAME contained "RANSOMWARE") still added points. Now only the
+    # rule-name column of real "rule path" lines is looked at, and ignored rules are skipped.
+    ignored = set()
+    for il in ("yara-ignore.txt", "yara-ignore.local.txt"):
+        try:
+            with open(os.path.join(HERE_DIR, il), "r", errors="replace") as f:
+                for l in f:
+                    l = l.split("#", 1)[0].strip()
+                    if l:
+                        ignored.add(l)
+        except OSError:
+            pass
+    rule_line = re.compile(r"^([A-Za-z0-9_]+) /")
     for logfile in logs:
         try:
-            with open(logfile, "r") as f:
-                content = f.read()
-                if "vmdetect" in content:
-                    found_vm = True
-                if "DetectEncryptedVariants" in content:
-                    found_enc = True
-                if "RANSOMWARE" in content:
-                    found_ransom = True
-                if "MIRAI" in content or "MassHunt" in content or "CYFARE" in content:
-                    found_ransom = True
-                # ELF-specific rules
-                if "ELF_Obfuscated_Ransom_String" in content:
-                    found_ransom = True
-                if "ELF_High_Entropy" in content:
-                    found_enc = True
+            with open(logfile, "r", errors="replace") as f:
+                for line in f:
+                    m = rule_line.match(line)
+                    if not m or m.group(1) in ignored:
+                        continue
+                    rule = m.group(1)
+                    if "vmdetect" in rule:
+                        found_vm = True
+                    if "DetectEncryptedVariants" in rule or "ELF_High_Entropy" in rule:
+                        found_enc = True
+                    if ("RANSOMWARE" in rule or "MIRAI" in rule or "MassHunt" in rule or "CYFARE" in rule
+                            or "ELF_Obfuscated_Ransom_String" in rule):
+                        found_ransom = True
         except OSError:
             pass
     if found_vm:
@@ -346,6 +393,38 @@ EXT_TIMEOUT = float(os.environ.get("PRESCAN_EXTERNAL_TIMEOUT", "120"))
 EXT_MAX = int(os.environ.get("PRESCAN_EXTERNAL_MAX", "10"))
 EXT_BUDGET = float(os.environ.get("PRESCAN_EXTERNAL_BUDGET", "180"))
 CAPA_MAX_MB = float(os.environ.get("PRESCAN_CAPA_MAX_MB", "30"))
+CAPA_TIMEOUT = float(os.environ.get("PRESCAN_CAPA_TIMEOUT") or EXT_TIMEOUT)   # per file; game.conf CAPA_TIMEOUT
+
+
+def _ext_workers():
+    """How many capa / Detect It Easy runs go at once. capa is single-threaded, so one run uses one core; with several
+    files queued the rest of the CPU sat idle. PRESCAN_EXTERNAL_WORKERS = a number, or auto (default): half the
+    cores, at most 4, and no more than one per ~1.5 GB of free RAM (a big file makes capa take about that much)."""
+    v = os.environ.get("PRESCAN_EXTERNAL_WORKERS", "auto").strip()
+    if v.isdigit() and int(v) >= 1:
+        return min(int(v), 16)
+    try:
+        n = max(1, (os.cpu_count() or 2) // 2)
+    except (OSError, ValueError):
+        n = 1
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    n = min(n, max(1, int(line.split()[1]) // 1_500_000))   # kB
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    return max(1, min(n, 4))
+
+
+EXT_WORKERS = _ext_workers()
+# The shared state (findings, capa_stats, the cache) is only touched with _lk held. It is let go only while a child
+# process runs (see _run_limited), which is the one slow part, so workers overlap there and nowhere else.
+_lk = threading.RLock()
+_par = False            # True while run_external_queue runs more than one worker: the budget is then wall-clock
+_q_t0 = 0.0
+_q_base = 0.0
 ext_spent = 0.0
 CAPA_BIN = (os.environ.get("PRESCAN_CAPA_BIN") or shutil.which("capa")) if os.environ.get("PRESCAN_CAPA", "auto") != "0" else None
 HERE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -371,6 +450,17 @@ ext_runs = 0
 
 
 def _run_limited(cmd, timeout):
+    held = _lk._is_owned()
+    if held:
+        _lk.release()       # let the other workers run their children meanwhile
+    try:
+        return _run_limited_locked(cmd, timeout)
+    finally:
+        if held:
+            _lk.acquire()
+
+
+def _run_limited_locked(cmd, timeout):
     with tempfile.TemporaryFile() as errf:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True,
                                 errors="replace", start_new_session=True)
@@ -399,61 +489,228 @@ def _run_limited(cmd, timeout):
         return out, timed_out, why
 
 
-def _ext_timeout():
-    left = EXT_BUDGET - ext_spent
-    return 0 if left < 5 else min(EXT_TIMEOUT, left)
+def _ext_spent_now():
+    return _q_base + (time.monotonic() - _q_t0) if _par else ext_spent
 
 
-def run_external(path, rel):
-    global ext_runs, ext_spent
-    if not (CAPA_BIN or DIE_BIN) or ext_runs >= EXT_MAX:
+def _spend(dt):
+    """Sequential runs add up their own time. With workers the budget is wall-clock instead (a sum over workers would
+    use it up N times too fast and give no gain)."""
+    global ext_spent
+    if not _par:
+        ext_spent += dt
+
+
+def _ext_timeout(per_file=None):
+    left = EXT_BUDGET - _ext_spent_now()
+    return 0 if left < 5 else min(EXT_TIMEOUT if per_file is None else per_file, left)
+
+
+ext_queue = []      # (priority, size, path, rel): capa / Detect It Easy run after the walk, most important file first
+
+
+def _progress(phase, done=0, total=0, label="", item_start=0, limit=0):
+    """One PROGRESS line on stderr. This script's stdout is only read once it exits, so without these a capa run of a
+    few minutes looks like a hang; wq-prescan.sh relays them to the log and to the progress bar in wq-ui. Never fatal."""
+    try:
+        label = re.sub(r"[\x00-\x1f\x7f\s]+", " ", _safe(label)).strip()[:100] or "-"
+        sys.stderr.write("PROGRESS\t%s\t%d\t%d\t%s\t%d\t%d\n" % (phase, done, total, label, int(item_start), int(limit)))
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def run_external(path, rel, prio=2):
+    """Queue a file for capa / Detect It Easy. They used to run in directory order inside the walk, so the first ten
+    DLLs found used up the file limit and the time, and the game's own .exe was often never looked at."""
+    if not (CAPA_BIN or DIE_BIN):
         return
-    if DEADLINE is not None and time.monotonic() > DEADLINE:
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    ext_queue.append((prio, size, path, rel))
+
+
+# capa result cache. capa's answer depends only on the file's bytes, capa itself and its rules, and it takes minutes,
+# so it is kept per game in <game>/.capa-cache (read here, inside the read-only jail; wq-prescan.sh writes it from the
+# CAPACACHE lines printed at the end). A file that ran out of time is remembered too, so a 120s timeout is not paid at
+# every launch: it is tried again only when the time limit has been raised. PRESCAN_CAPA_CACHE=0 (CAPA_HASH_CACHE=0 in
+# config.sh) switches this off. Lines: sha256 TAB ident TAB ok|timeout TAB seconds-limit TAB {"rule name":"namespace"}
+CAPA_CACHE_ON = os.environ.get("PRESCAN_CAPA_CACHE", "1") != "0"
+GAME_ROOT = ""
+_capa_cache = None
+_capa_ident_v = None
+capa_cache_new = []      # (sha256, status, limit, {rule: namespace}) found this run
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _capa_ident():
+    """Which capa, rules, signatures and options a cached result belongs to: any change makes old results unusable."""
+    global _capa_ident_v
+    if _capa_ident_v is None:
+        h = hashlib.sha256()
+
+        def add(p):
+            try:
+                st = os.stat(p)
+                h.update(("%s|%d|%d\n" % (p, st.st_size, st.st_mtime_ns)).encode("utf-8", "replace"))
+            except OSError:
+                h.update(("%s|missing\n" % p).encode("utf-8", "replace"))
+        add(CAPA_BIN)
+        h.update(" ".join(CAPA_EXTRA).encode("utf-8", "replace"))
+        for d in (CAPA_RULES, CAPA_SIGS):
+            if os.path.isdir(d):
+                n = 0
+                for dp, dn, fn in os.walk(d):
+                    dn.sort()
+                    for f in sorted(fn):
+                        add(os.path.join(dp, f))
+                        n += 1
+                    if n > 50000:
+                        break
+        _capa_ident_v = h.hexdigest()[:32]
+    return _capa_ident_v
+
+
+def _capa_cache_load():
+    global _capa_cache
+    if _capa_cache is not None:
         return
-    if _ext_timeout() == 0:
+    _capa_cache = {}
+    ident = _capa_ident()
+    try:
+        with open(os.path.join(GAME_ROOT, ".capa-cache"), encoding="utf-8", errors="replace") as f:
+            text = f.read(8_000_000)
+    except OSError:
         return
-    ext_runs += 1
+    for line in text.split("\n"):
+        q = line.split("\t")
+        if len(q) != 5 or q[1] != ident or q[2] not in ("ok", "timeout") or not re.fullmatch(r"[0-9a-f]{64}", q[0]) \
+           or not re.fullmatch(r"[0-9]{1,7}", q[3]):
+            continue
+        try:
+            rules = json.loads(q[4])
+        except ValueError:
+            continue
+        if isinstance(rules, dict) and len(rules) < 5000 and all(isinstance(k, str) and isinstance(v, str) for k, v in rules.items()):
+            _capa_cache[q[0]] = (q[2], int(q[3]), rules)
+
+
+def _capa_count(rules):
+    """capa gave a result for one file: count it, and the rules and namespaces seen."""
+    capa_stats["ok"] += 1
+    capa_stats["names"].update(rules.keys())
+    for _r in rules.values():
+        _ns = (((_r or {}).get("meta") or {}).get("namespace") or "other")
+        capa_stats["ns"][_ns.split("/")[0]] += 1
+
+
+def _analyse_locked(path, rel):
+    with _lk:
+        _analyse(path, rel)
+
+
+def run_external_queue():
+    """The start exe first, then other programs, smaller files before larger ones within each group. Bounded by
+    PRESCAN_EXTERNAL_MAX files and PRESCAN_EXTERNAL_BUDGET seconds, not by PRESCAN_TIME_CAP (that is for the walk).
+    Up to EXT_WORKERS files are analysed at the same time (the order they start in is still this priority order)."""
+    global _par, _q_t0, _q_base
+    ext_queue.sort()
+    phase = "capa" if CAPA_BIN else "die"
+    total = min(len(ext_queue), EXT_MAX)
+    workers = max(1, min(EXT_WORKERS, len(ext_queue)))
+    if workers > 1:
+        _q_base, _q_t0, _par = ext_spent, time.monotonic(), True
+    pending = set()
+    done_n = 0
+
+    def reap(block):
+        nonlocal pending, done_n
+        if not pending:
+            return
+        d, pending = wait(pending, return_when=FIRST_COMPLETED) if block else (set(), pending)
+        for f in d:
+            done_n += 1
+            try:
+                f.result()
+            except Exception:           # one bad file must not stop the rest (the walk does the same)
+                with _lk:
+                    capa_stats["fail"] += 1
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        for n, (_p, _sz, path, rel) in enumerate(ext_queue):
+            while pool and (len(pending) >= workers or (pending and ext_runs + len(pending) >= EXT_MAX)):
+                reap(True)
+            with _lk:
+                stop = ext_runs + len(pending) >= EXT_MAX or _ext_timeout() == 0
+                total = max(n + 1, min(len(ext_queue), EXT_MAX + capa_stats["cached"]))   # cached answers cost no budget
+                if stop:
+                    capa_stats["unreached"] = len(ext_queue) - n
+                limit = _ext_timeout(CAPA_TIMEOUT if CAPA_BIN else None)
+            if stop:
+                break
+            _progress(phase, done_n, total, "%s (file %d of %d%s)" % (rel, n + 1, total,
+                      ", %d at once" % workers if workers > 1 else ""), time.time(), limit)
+            if pool:
+                pending.add(pool.submit(_analyse_locked, path, rel))
+            else:
+                _analyse_locked(path, rel)
+                done_n += 1
+        while pending:
+            reap(True)
+    finally:
+        if pool:
+            pool.shutdown(wait=True)
+        _par = False
+    if total:
+        _progress(phase, total, total, "finished %d file(s)" % ext_runs)
+
+
+def _analyse(path, rel):
+    global ext_runs
+    ran = False      # something was actually run (not answered from the cache): only that uses the per-launch budget
     seen = set()
     if CAPA_BIN:
         try:
             big = CAPA_MAX_MB > 0 and os.path.getsize(path) > CAPA_MAX_MB * 1048576
         except OSError:
             big = False
-        limit = _ext_timeout()
+        limit = _ext_timeout(CAPA_TIMEOUT)
         if big:
             capa_stats["big"] += 1
             rules = {}
         elif limit == 0:
             rules = {}
         else:
-            t_start = time.monotonic()
-            try:
-                cmd = [CAPA_BIN, "-q", "-j"]
-                if os.path.isdir(CAPA_RULES):
-                    cmd += ["-r", CAPA_RULES]
-                if os.path.isdir(CAPA_SIGS):
-                    cmd += ["-s", CAPA_SIGS]
-                out, timed_out, why = _run_limited(cmd + CAPA_EXTRA + [path], limit)
-                if timed_out:
-                    capa_stats["timeout"] += 1
-                    capa_stats["fail"] += 1
-                    rules = {}
-                    capa_stats["why"] = capa_stats["why"] or ("last output before the cut-off: " + why if why else "")
-                else:
-                    rules = (json.loads(out).get("rules") or {}) if out.strip() else {}
-                    if out.strip():
-                        capa_stats["ok"] += 1
-                        capa_stats["names"].update(rules.keys())
-                        for _r in rules.values():
-                            _ns = (((_r or {}).get("meta") or {}).get("namespace") or "other")
-                            capa_stats["ns"][_ns.split("/")[0]] += 1
-                    else:
-                        capa_stats["fail"] += 1
-                        capa_stats["why"] = capa_stats["why"] or ("capa said: " + why if why else "capa printed nothing")
-            except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-                rules = {}
+            sha = hit = None
+            if CAPA_CACHE_ON:
+                try:
+                    sha = _sha256(path)
+                    _capa_cache_load()
+                    hit = _capa_cache.get(sha)
+                except OSError:
+                    sha = hit = None
+            if hit and hit[0] == "ok":
+                rules = {k: {"meta": {"namespace": v}} for k, v in hit[2].items()}
+                capa_stats["cached"] += 1
+                _capa_count(rules)
+            elif hit and hit[0] == "timeout" and hit[1] >= limit:
+                capa_stats["cached"] += 1
+                capa_stats["timeout"] += 1
                 capa_stats["fail"] += 1
-            ext_spent += time.monotonic() - t_start
+                rules = {}
+                capa_stats["why"] = capa_stats["why"] or "it ran out of time on an earlier launch too, with a limit at least this long (remembered, not retried)"
+            else:
+                rules = _capa_run(path, limit, sha)
+                ran = True
         for rule in rules.values():
             ns = (((rule or {}).get("meta") or {}).get("namespace") or "")
             for prefixes, kind in CAPA_KINDS:
@@ -461,17 +718,71 @@ def run_external(path, rel):
                     seen.add(kind)
                     add(kind, rel)
     if DIE_BIN:
-        limit = _ext_timeout()
-        out = ""
-        if limit:
-            t_start = time.monotonic()
-            try:
-                out, _t, _w = _run_limited([DIE_BIN, path], limit)
-            except (OSError, subprocess.SubprocessError):
-                out = ""
-            ext_spent += time.monotonic() - t_start
-        if DIE_PACKED.search(out):
-            add("die_packed", rel)
+        ran = _die(path, rel) or ran
+    if ran:
+        ext_runs += 1
+
+
+def _ns_of(rule):
+    ns = ((rule or {}).get("meta") or {}).get("namespace")
+    return ns if isinstance(ns, str) else ""
+
+
+def _capa_remember(sha, status, limit, rules):
+    if len(capa_cache_new) < 200:
+        capa_cache_new.append((sha, status, limit, rules))
+    if _capa_cache is not None:
+        _capa_cache[sha] = (status, limit, rules)
+
+
+def _capa_run(path, limit, sha):
+    """Run capa on one file for at most limit seconds; its rules ({} when it gave no result). A finished or timed-out
+    run goes to the cache (a crash or empty output does not: that may be a one-off)."""
+    rules = {}
+    t_start = time.monotonic()
+    try:
+        cmd = [CAPA_BIN, "-q", "-j"]
+        if os.path.isdir(CAPA_RULES):
+            cmd += ["-r", CAPA_RULES]
+        if os.path.isdir(CAPA_SIGS):
+            cmd += ["-s", CAPA_SIGS]
+        out, timed_out, why = _run_limited(cmd + CAPA_EXTRA + [path], limit)
+        if timed_out:
+            capa_stats["timeout"] += 1
+            capa_stats["fail"] += 1
+            capa_stats["why"] = capa_stats["why"] or ("last output before the cut-off: " + why if why else "")
+            if sha:
+                _capa_remember(sha, "timeout", limit, {})
+        else:
+            rules = (json.loads(out).get("rules") or {}) if out.strip() else {}
+            if out.strip():
+                _capa_count(rules)
+                if sha:
+                    _capa_remember(sha, "ok", 0, {k: _ns_of(r) for k, r in rules.items()})
+            else:
+                capa_stats["fail"] += 1
+                capa_stats["why"] = capa_stats["why"] or ("capa said: " + why if why else "capa printed nothing")
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        rules = {}
+        capa_stats["fail"] += 1
+    _spend(time.monotonic() - t_start)
+    return rules
+
+
+def _die(path, rel):
+    """Detect It Easy on one file; True when it was actually run."""
+    limit = _ext_timeout()
+    out = ""
+    if limit:
+        t_start = time.monotonic()
+        try:
+            out, _t, _w = _run_limited([DIE_BIN, path], limit)
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _spend(time.monotonic() - t_start)
+    if DIE_PACKED.search(out):
+        add("die_packed", rel)
+    return bool(limit)
 
 
 def main():
@@ -481,6 +792,8 @@ def main():
         return 2
     gamedir = args[0]
     start = args[args.index("--start") + 1] if "--start" in args and args.index("--start") + 1 < len(args) else ""
+    global GAME_ROOT
+    GAME_ROOT = gamedir
     root = os.path.join(gamedir, "game")
     if not os.path.isdir(root):
         print("no game/ folder in %s" % gamedir, file=sys.stderr)
@@ -490,6 +803,7 @@ def main():
     except (AttributeError, ValueError):
         pass
     skipped_files = 0
+    _progress("static", 0, 0, "reading the files in game/")
     t0 = time.monotonic()
     global DEADLINE
     DEADLINE = t0 + TIME_CAP
@@ -536,7 +850,7 @@ def main():
                     if is_elf:
                         if not ELF_SKIP.match(fn):
                             check_strings(path, rel, st.st_size)
-                            run_external(path, rel)
+                            run_external(path, rel, 1 if st.st_mode & 0o111 else 2)
                     elif (is_text or is_shebang or ext in ind.SCRIPT_EXT) and st.st_size <= ind.TEXT_MAX_BYTES:
                         if (is_shebang or ext in ind.SCRIPT_EXT) and ext != ".sh":
                             check_script(path, rel)
@@ -548,9 +862,9 @@ def main():
                 if ext in PE_EXT or is_start:
                     info = parse_pe(path, st.st_size)
                     if info:
-                        check_pe(rel, info)
+                        _flagged = check_pe(rel, info)
                         check_strings(path, rel, st.st_size, want_embedded=True)
-                        run_external(path, rel)
+                        run_external(path, rel, capa_prio(rel, info, is_start, ext, _flagged))
                 elif ext in DATA_EXT and st.st_size >= 4:
                     with open(path, "rb") as f:
                         magic = f.read(4)
@@ -566,6 +880,8 @@ def main():
             except Exception:
                 skipped_files += 1
                 continue
+
+    run_external_queue()
 
     # --- YARA Log Scanner ---
     check_yara_logs(gamedir)
@@ -648,19 +964,25 @@ def main():
         if capa_stats["ok"] + capa_stats["fail"] + capa_stats["big"] == 0:
             print("INFO\tcapa: installed, no Windows executable in game/ to analyse")
         else:
-            msg = "capa: analysed %d PE file(s), %d behaviour rule(s) matched" % (capa_stats["ok"], len(capa_stats["names"]))
+            msg = "capa: analysed %d PE file(s)%s, %d behaviour rule(s) matched" % (
+                capa_stats["ok"], " (%d of them answered from the hash cache, no re-run)" % capa_stats["cached"] if capa_stats["cached"] else "",
+                len(capa_stats["names"]))
             if capa_stats["ns"]:
                 msg += " (%s)" % ", ".join("%s %d" % kv for kv in capa_stats["ns"].most_common(6))
             if capa_stats["fail"]:
                 msg += ". capa gave NO result for %d file(s)" % capa_stats["fail"]
                 if capa_stats["timeout"]:
-                    msg += " (%d of them ran out of time: %gs per file, %gs in all; raise PRESCAN_EXTERNAL_TIMEOUT / PRESCAN_EXTERNAL_BUDGET, or untick 'capa behaviour scan')" % (capa_stats["timeout"], EXT_TIMEOUT, EXT_BUDGET)
+                    msg += " (%d of them ran out of time: %gs per file, %gs in all; raise 'capa time limit' in wq-ui (CAPA_TIMEOUT) / PRESCAN_EXTERNAL_BUDGET, or untick 'capa behaviour scan')" % (capa_stats["timeout"], CAPA_TIMEOUT, EXT_BUDGET)
                 if capa_stats["why"]:
                     msg += " [%s]" % capa_stats["why"]
                 msg += ": run ./wq-scan-probe.sh to see where capa stalls"
+            if capa_stats["unreached"]:
+                msg += ". %d more program(s) were NOT analysed because the limit of %d files / %gs in all was reached (PRESCAN_EXTERNAL_MAX / PRESCAN_EXTERNAL_BUDGET); the start exe and .exe files go first" % (capa_stats["unreached"], EXT_MAX, EXT_BUDGET)
             if capa_stats["big"]:
-                msg += ". %d file(s) over %gMB were not given to capa (PRESCAN_CAPA_MAX_MB)" % (capa_stats["big"], CAPA_MAX_MB)
+                msg += ". %d file(s) over %gMB were not given to capa ('capa max file size' in wq-ui, CAPA_MAX_MB)" % (capa_stats["big"], CAPA_MAX_MB)
             print("INFO\t" + msg)
+    for _sha, _st, _lim, _rl in capa_cache_new:    # wq-prescan.sh validates these and appends them to <game>/.capa-cache
+        print("CAPACACHE\t%s\t%s\t%s %d %s" % (_sha, _capa_ident(), _st, _lim, json.dumps(_rl, separators=(",", ":"), sort_keys=True)))
     print("SCORE\t%d\t%s" % (sum(POINTS[k] for k in findings), ",".join(sorted(findings))))
     return 0
 

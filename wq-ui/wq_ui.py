@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
     QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -43,6 +43,7 @@ import wq_sandboxtest  # noqa: E402
 import wq_relax_dialog  # noqa: E402
 import wq_notify  # noqa: E402
 import wq_themes  # noqa: E402
+import wq_fonts  # noqa: E402
 import wq_xray  # noqa: E402
 import wq_entropy_tab  # noqa: E402
 import wq_findings_tab  # noqa: E402
@@ -54,6 +55,7 @@ CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / 
 SETTINGS_FILE = CONF_DIR / "settings.json"
 DEFAULT_CSS = CONF_DIR / "style.css"
 THEMES_DIR = CONF_DIR / "themes"
+FONTS_DIR = CONF_DIR / "fonts"          # drop .ttf / .otf here: see wq_fonts.py
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / APP_NAME
 MARK = "wq-ui integration"
 
@@ -63,7 +65,8 @@ Checked, Unchecked, Partial = (Qt.CheckState.Checked, Qt.CheckState.Unchecked,
 
 # settings
 class Settings:
-    DEFAULTS = {"qroot": "", "theme": "system", "css_enabled": True, "css_path": str(DEFAULT_CSS),
+    DEFAULTS = {"qroot": "", "theme": "system", "console_autoclear": True, "css_enabled": True, "css_path": str(DEFAULT_CSS),
+                "font_family": "", "font_logs": True,      # font override from the fonts folder; "" = the theme's own font
                 # remembered between sessions (written on close)
                 "geometry": "", "splitter": [], "tab": 0, "last_games": [],
                 "notify": True, "notify_clean": False, "notify_unfocused_only": True,   # desktop notifications
@@ -94,6 +97,7 @@ class ThemeManager(QObject):
         self.mode = "dark"
         self.theme_id = ""            # "" = plain light/dark, else a wq_themes id
         self._sys_palette = QPalette(app.palette())   # before we override it
+        self.fonts = wq_fonts.FontManager(FONTS_DIR)   # user fonts, registered in apply()
         app.setStyle("Fusion")
 
         self.watcher = QFileSystemWatcher(self)
@@ -145,6 +149,8 @@ class ThemeManager(QObject):
                 want.append(str(f))
         if THEMES_DIR.is_dir():
             want.append(str(THEMES_DIR))
+        if FONTS_DIR.is_dir():
+            want.append(str(FONTS_DIR))          # fonts copied in or deleted show up live
         if path is not None:
             if path.exists():
                 want.append(str(path))
@@ -159,6 +165,7 @@ class ThemeManager(QObject):
             self.watcher.addPaths(new)
 
     def apply(self):
+        self.fonts.rescan()                # before the stylesheet, so the override's family exists
         self.mode = self.resolve_mode()
         named = self.available_themes().get(self.settings.data["theme"])
         self.theme_id = named.id if named else ""
@@ -181,8 +188,10 @@ class ThemeManager(QObject):
         tokens.update(ensure_checkbox_icons(tokens))
         self.tokens = tokens
         self.app.setPalette(self._palette(tokens))
+        font_qss = wq_fonts.override_qss(self.settings.data.get("font_family", ""), self.fonts.families(),
+                                         bool(self.settings.data.get("font_logs", True)))
         self.app.setStyleSheet(core.substitute_tokens(
-            core.BUILTIN_QSS + "\n" + theme_qss + "\n" + extra, tokens))
+            core.BUILTIN_QSS + "\n" + theme_qss + "\n" + font_qss + "\n" + extra, tokens))
         self.changed.emit()
 
     @staticmethod
@@ -510,7 +519,7 @@ def make_table(headers: list[str], stretch_col: int | None = None) -> QTableWidg
 
 # settings dialog
 class SettingsDialog(QDialog):
-    def __init__(self, settings: Settings, parent=None):
+    def __init__(self, settings: Settings, parent=None, fonts=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setMinimumWidth(560)
@@ -550,6 +559,35 @@ class SettingsDialog(QDialog):
                               "~/.config/wq-ui/matugen-{mode}.css. Lets matugen write one file per mode.",
                               name="hint"))
 
+        # fonts: drop .ttf/.otf files in the fonts folder (or use Add), pick one to override the theme's font
+        self.fonts = fonts
+        self.font_combo = self.font_logs = self.font_list = self.font_preview = None
+        if fonts is not None:
+            self.font_combo = QComboBox()
+            self.font_combo.currentIndexChanged.connect(lambda *_: self._font_preview())
+            form.addRow("Font override", self.font_combo)
+            self.font_logs = QCheckBox("Also use it in the console and alert logs")
+            self.font_logs.setChecked(bool(s.get("font_logs", True)))
+            form.addRow("", self.font_logs)
+            self.font_preview = label("", name="hint", wrap=False)
+            form.addRow("", self.font_preview)
+            self.font_list = QListWidget()
+            self.font_list.setMaximumHeight(96)
+            self.font_list.currentItemChanged.connect(lambda *_: self._font_buttons())
+            form.addRow("Your fonts", self.font_list)
+            self.font_add = QPushButton("Add font…")
+            self.font_add.clicked.connect(self._add_fonts)
+            self.font_del = QPushButton("Remove")
+            self.font_del.clicked.connect(self._remove_font)
+            fopen = QPushButton("Open folder")
+            fopen.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(fonts.dir))))
+            form.addRow("", self._row(self.font_add, self.font_del, fopen))
+            form.addRow("", label(f"Put .ttf or .otf files in {fonts.dir} and they show up here. Remove sends the file "
+                                  "to the trash. “Theme default” goes back to the theme's own font. Your custom CSS "
+                                  "file still overrides this.", name="hint"))
+            self._want_font = s.get("font_family", "") or ""
+            self._refresh_fonts()
+
         self.notify_on = QCheckBox("Notify me about alerts and warnings")
         self.notify_on.setChecked(bool(s.get("notify", True)))
         form.addRow("Notifications", self.notify_on)
@@ -572,6 +610,69 @@ class SettingsDialog(QDialog):
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+
+    def _refresh_fonts(self):
+        """Rebuild the font list and the override box from what is in the fonts folder."""
+        if self.fonts is None:
+            return
+        self.fonts.rescan()
+        if self.font_combo.count():
+            self._want_font = self.font_combo.currentData() or ""
+        self.font_combo.blockSignals(True)
+        self.font_combo.clear()
+        self.font_combo.addItem("Theme default", "")
+        for fam in self.fonts.families():
+            self.font_combo.addItem(fam, fam)
+        self.font_combo.setCurrentIndex(max(0, self.font_combo.findData(self._want_font)))
+        self.font_combo.blockSignals(False)
+        self.font_list.clear()
+        for e in self.fonts.sorted_entries():
+            it = QListWidgetItem(e.label)
+            it.setData(Qt.ItemDataRole.UserRole, str(e.path))
+            it.setToolTip(str(e.path))
+            self.font_list.addItem(it)
+        self._font_preview()
+        self._font_buttons()
+
+    def _font_buttons(self):
+        self.font_del.setEnabled(self.font_list.currentItem() is not None)
+
+    def _font_preview(self):
+        fam = wq_fonts.safe_family(self.font_combo.currentData() or "")
+        self.font_preview.setText("The quick brown fox jumps over the lazy dog 0123456789" if fam else "")
+        self.font_preview.setStyleSheet(f'font-family: "{fam}"; font-size: 16px;' if fam else "")
+
+    def _add_fonts(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Add fonts", str(Path.home()),
+                                                "Fonts (*.ttf *.TTF *.otf *.OTF);;All files (*)")
+        problems, added = [], None
+        for f in files:
+            dest, why = self.fonts.install(Path(f))
+            if dest is None:
+                problems.append(why)
+            else:
+                added = dest
+        self._refresh_fonts()
+        if added is not None:                       # select the first thing the user just added
+            e = self.fonts.entries.get(added)
+            if e is not None and e.families:
+                self.font_combo.setCurrentIndex(max(0, self.font_combo.findData(e.families[0])))
+        if problems:
+            QMessageBox.warning(self, "Add fonts", "\n".join(problems))
+
+    def _remove_font(self):
+        it = self.font_list.currentItem()
+        if it is None:
+            return
+        path = Path(it.data(Qt.ItemDataRole.UserRole))
+        if QMessageBox.question(self, "Remove font", f"Remove {path.name} from the fonts folder?\n"
+                                "It is sent to the trash where your desktop has one, otherwise deleted.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        ok, msg = self.fonts.remove(path)
+        if not ok:
+            QMessageBox.warning(self, "Remove font", msg)
+        self._refresh_fonts()
 
     def _test_notify(self, btn: QPushButton):
         ok = self._notifier.send("wine-quarantine", "Notifications are working.", "normal")
@@ -608,11 +709,17 @@ class SettingsDialog(QDialog):
         if f:
             self.css.setText(f)
 
+    def _font_values(self) -> dict:
+        if self.fonts is None:
+            return {}
+        return {"font_family": self.font_combo.currentData() or "", "font_logs": self.font_logs.isChecked()}
+
     def values(self) -> dict:
         return {"qroot": self.root.text().strip(), "theme": self.theme.currentData(),
                 "css_enabled": self.css_on.isChecked(), "css_path": self.css.text().strip(),
                 "notify": self.notify_on.isChecked(), "notify_unfocused_only": self.notify_bg.isChecked(),
-                "notify_clean": self.notify_clean.isChecked()}
+                "notify_clean": self.notify_clean.isChecked(),
+                **self._font_values()}
 
 
 # main window
@@ -626,7 +733,12 @@ _LOG_PREFIX = _re.compile(r"^\[[^\]\s][^\]]*\](?= )")
 _LOG_HEAD = _re.compile(r"^(?:\[[^\]]+\] )?(?:--- .+ ---|-- .+)$")
 _LOG_BAR = _re.compile(r"^(?:\[[^\]]+\] )?={5,}\s*$")
 _LOG_ERR = _re.compile(r"^(?:\[[^\]]+\] )?(FATAL|ERROR|Error)\b")
-_LOG_VERDICT = _re.compile(r"VERDICT: (REVIEW NEEDED|CLEAN|OK|PASS)")
+_LOG_VERDICT = _re.compile(r"VERDICT: (REVIEW NEEDED|SANDBOX LEAK|LAUNCH BLOCKED|OK, minor notes|TAINTED|CLEAN|OK|PASS)")
+_LOG_VERDICT_STYLE = {"REVIEW NEEDED": "bad", "SANDBOX LEAK": "bad", "LAUNCH BLOCKED": "blocked_bold",
+                      "OK, minor notes": "warn_bold", "TAINTED": "warn_bold"}
+# a blocked launch is orange: not an ALERT (red) and not a plain warning (amber)
+_LOG_BLOCKED_HEAD = _re.compile(r"^(?:\[[^\]]+\] )?--- Why it was blocked ---$")
+_LOG_BLOCKED_LINE = _re.compile(r"wq: (?:refusing to launch|aborting launch)|\[SANDBOX-VERIFY\] (?:FAIL|ABORT)")
 _LOG_TAGS = (("[ALERT]", "alert_tag"), ("[WARN]", "warn_tag"), ("[LEAK]", "alert_tag"),
              ("[INFO]", "info"), ("[info]", "info"), ("[ok]", "ok"))
 
@@ -639,7 +751,11 @@ def log_spans(line: str, prefix: bool = False) -> list[tuple[int, int, str]]:
         out.append((0, n, "alert_line"))
     elif "[WARN]" in line:
         out.append((0, n, "warn_line"))
-    if _LOG_HEAD.match(line):
+    elif _LOG_BLOCKED_LINE.search(line):
+        out.append((0, n, "blocked_line"))
+    if _LOG_BLOCKED_HEAD.match(line):
+        out.append((0, n, "blocked_bold"))
+    elif _LOG_HEAD.match(line):
         out.append((0, n, "heading"))
     elif _LOG_BAR.match(line):
         out.append((0, n, "dim"))
@@ -659,7 +775,7 @@ def log_spans(line: str, prefix: bool = False) -> list[tuple[int, int, str]]:
             i = line.find(tag, i + len(tag))
     m = _LOG_VERDICT.search(line)
     if m:
-        out.append((m.start(1), m.end(1) - m.start(1), "bad" if m.group(1) == "REVIEW NEEDED" else "verdict_ok"))
+        out.append((m.start(1), m.end(1) - m.start(1), _LOG_VERDICT_STYLE.get(m.group(1), "verdict_ok")))
     return out
 
 
@@ -685,7 +801,15 @@ class LogHighlighter(QSyntaxHighlighter):
                 t.setFontWeight(QFont.Weight.Bold)
             return t
 
+        # orange: the theme's own "blocked" colour if it defines one, else halfway between its warn and error colours
+        w, e = c("warn"), c("error")
+        orange = self._theme.tokens.get("blocked") or "#%02x%02x%02x" % (
+            (w.red() * 6 + e.red() * 4) // 10, (w.green() * 6 + e.green() * 4) // 10, (w.blue() * 6 + e.blue() * 4) // 10)
+        c_ = c
+        c = lambda k: c_(k) if k != "blocked" else QColor(orange)   # noqa: E731
+
         self._fmt = {
+            "blocked_line": f("blocked"), "blocked_bold": f("blocked", bold=True), "warn_bold": f("warn", bold=True),
             "alert_line": f("error"), "warn_line": f("warn"),
             "alert_tag": f("surface", "error", True), "warn_tag": f("surface", "warn", True),
             "heading": f("primary", bold=True), "dim": f("on_surface_variant"),
@@ -786,6 +910,7 @@ class MainWindow(QMainWindow):
 
         self.alert_timer = QTimer(self)
         self.alert_timer.timeout.connect(self.refresh_alerts)
+        self.alert_timer.timeout.connect(self.refresh_scan_progress)
         self.alert_timer.timeout.connect(self.poll_notifications)
         self.alert_timer.start(1500)
         self.age_timer = QTimer(self)                  # keeps "5m ago" in the Last run column honest
@@ -964,6 +1089,7 @@ class MainWindow(QMainWindow):
         self.xray_tab.changed.connect(self.on_xray_changed)
         self.tabs.addTab(self.xray_tab, "X-Ray")
         self.runs_tab = wq_visuals.RunsTab(self.theme)
+        self.runs_tab.taint_cleared.connect(self._on_taint_cleared)
         self.tabs.addTab(self.runs_tab, "Runs")
         self.entropy_tab = wq_entropy_tab.EntropyTab(self.theme)   # last, so Ctrl+1..6 keep their meaning
         self.tabs.addTab(self.entropy_tab, "Entropy")
@@ -1115,22 +1241,7 @@ class MainWindow(QMainWindow):
              [("None", ""), ("ptrace + cross-process memory", "ptrace,process_vm_readv,process_vm_writev"),
               ("mount family", "mount,umount2,pivot_root")]),
         ):
-            row = QHBoxLayout()
-            lab = QLabel(text)
-            lab.setMinimumWidth(170)
-            row.addWidget(lab)
-            c = QComboBox()
-            c.setEditable(True)
-            c.setMinimumWidth(180)
-            for t, val in presets:
-                c.addItem(t, val)
-            c.lineEdit().setPlaceholderText(core.TEXT_HINTS[key])
-            _ClickOpensCombo(c)
-            c.setToolTip(tip)
-            c.editTextChanged.connect(lambda *_, k=key: self._text_edited(k))
-            self.texts[key] = c
-            row.addWidget(c, 1)
-            gl.addLayout(row)
+            self._text_row(gl, key, text, tip, presets)
         gl.addWidget(label("Extra firejail options (one per line)", name="hint"))
         self.extra_edit = QPlainTextEdit()
         self.extra_edit.setMaximumHeight(104)
@@ -1147,6 +1258,31 @@ class MainWindow(QMainWindow):
         gl.addWidget(self.extra_edit)
         self.extra_note = label("", "warn")
         gl.addWidget(self.extra_note)
+        self._add_group(g, v)
+
+        # YARA / capa limits
+        g = CollapsibleGroup("Scan limits (YARA, capa)", counted=False)
+        gl = g.body
+        gl.addWidget(label("How long a scan may run and how big a file it is given. Empty uses the built-in value. "
+                           "A file over the size limit is not scanned at all, so keep the limits generous for "
+                           "games you do not trust.", name="hint"))
+        for key, text, tip, presets in (
+            ("YARA_TIMEOUT", "YARA time limit (s)",
+             "Seconds for the whole YARA scan of this game (before launch and after a run), not per file. "
+             "A scan that runs out of time is logged as a warning and is tried again next time.",
+             [("Default (300 s)", ""), ("60 s", "60"), ("300 s", "300"), ("600 s", "600"), ("30 min", "1800")]),
+            ("YARA_MAX_FILESIZE_MB", "YARA max file size (MB)",
+             "Files larger than this are not given to YARA. Big archives and asset packs are the usual ones.",
+             [("Default (200 MB)", ""), ("50", "50"), ("200", "200"), ("500", "500"), ("2048", "2048")]),
+            ("CAPA_TIMEOUT", "capa time limit per file (s)",
+             "Seconds capa may spend on one program before it is cut off (pre-launch scan only). The total capa "
+             "budget, the static-check time cap and the hard stop are raised to fit when this is higher.",
+             [("Default (120 s)", ""), ("30 s", "30"), ("120 s", "120"), ("300 s", "300"), ("600 s", "600")]),
+            ("CAPA_MAX_MB", "capa max file size (MB)",
+             "Programs larger than this are not given to capa (it is slow on big executables). 0 = no size limit.",
+             [("Default (30 MB)", ""), ("10", "10"), ("30", "30"), ("100", "100"), ("No limit", "0")]),
+        ):
+            self._text_row(gl, key, text, tip, presets)
         self._add_group(g, v)
 
         # network
@@ -1315,6 +1451,24 @@ class MainWindow(QMainWindow):
         self.update_apply_bar()
         self._refresh_summaries()
 
+    def _text_row(self, gl, key, text, tip, presets):
+        row = QHBoxLayout()
+        lab = QLabel(text)
+        lab.setMinimumWidth(170)
+        row.addWidget(lab)
+        c = QComboBox()
+        c.setEditable(True)
+        c.setMinimumWidth(180)
+        for t, val in presets:
+            c.addItem(t, val)
+        c.lineEdit().setPlaceholderText(core.TEXT_HINTS[key])
+        _ClickOpensCombo(c)
+        c.setToolTip(tip)
+        c.editTextChanged.connect(lambda *_, k=key: self._text_edited(k))
+        self.texts[key] = c
+        row.addWidget(c, 1)
+        gl.addLayout(row)
+
     def _text_edited(self, key: str):
         if not self._loading:
             self._mark(key)
@@ -1456,6 +1610,22 @@ class MainWindow(QMainWindow):
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(12, 12, 12, 12)
+        # Live progress of the pre-launch / post-run scans (capa, YARA ...). They can run for minutes without a log
+        # line, so this says what is going on. Hidden when nothing is scanning.
+        self.scan_row = QWidget()
+        sr = QHBoxLayout(self.scan_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        self.scan_label = QLabel("")
+        self.scan_label.setTextFormat(Qt.TextFormat.PlainText)   # file names come from the game: never rich text
+        self.scan_label.setToolTip("What the scan is doing right now. The log only gets a line when a step starts or ends.")
+        sr.addWidget(self.scan_label, 3)
+        self.scan_bar = QProgressBar()
+        self.scan_bar.setRange(0, 1000)
+        self.scan_bar.setTextVisible(True)
+        self.scan_bar.setFormat("%p%")
+        sr.addWidget(self.scan_bar, 2)
+        self.scan_row.setVisible(False)
+        v.addWidget(self.scan_row)
         sp = QSplitter(Qt.Orientation.Vertical)
         v.addWidget(sp)
 
@@ -1464,6 +1634,13 @@ class MainWindow(QMainWindow):
         tv.setContentsMargins(0, 0, 0, 0)
         h = QHBoxLayout()
         h.addWidget(QLabel("Launcher output"), 1)
+        self.chk_autoclear = QCheckBox("Auto-clear")
+        self.chk_autoclear.setToolTip("Empties this launcher output when a new run starts, so it only ever shows the run you just "
+                                      "started. Off: output from earlier runs stays until you press Clear.\n"
+                                      "Not done while another game is still running, so its output is not wiped.")
+        self.chk_autoclear.setChecked(bool(self.settings.data.get("console_autoclear", True)))
+        self.chk_autoclear.toggled.connect(self._autoclear_toggled)
+        h.addWidget(self.chk_autoclear)
         b = QPushButton("Clear")
         b.clicked.connect(lambda: self.console.clear())
         h.addWidget(b)
@@ -1575,7 +1752,7 @@ class MainWindow(QMainWindow):
             it.setData(2, Qt.ItemDataRole.UserRole, loc[1])
             run_status, run_text, run_time = core.last_run(g.path)
             lr_text = run_text if not run_time else f"{run_text} · {core.human_ago(time.time() - run_time)}"
-            lr = (lr_text, {"never": "muted", "clean": "ok", "notes": "warn"}.get(run_status, "bad"))
+            lr = (lr_text, {"never": "muted", "clean": "ok", "notes": "warn", "tainted": "warn"}.get(run_status, "bad"))
             it.setToolTip(6, "No run recorded yet." if not run_time else
                           f"Latest run, from {g.path / 'logs'}.\nDetails are in the Monitor tab.")
             for col, (text, status) in ((2, loc), (3, net), (4, xe), (5, st), (6, lr)):
@@ -1587,6 +1764,26 @@ class MainWindow(QMainWindow):
             it.setIcon(0, wq_visuals.shield_icon(post, self.theme))
             it.setToolTip(0, f"{g.path}\n\n{post.tooltip(g.name)}")
         self.refresh_colors()
+        self._fit_cols()
+
+    def _fit_cols(self):
+        """Grow the fixed-width columns (Location..Last run) just enough for their header and longest cell, so
+        "Network" is not cut to "Networ" and "launch blocked · 2m ago" is not elided to "laun..2m ago". Only ever
+        grows (the Executable column stretches and gives the room back); capped so one long value can't take over."""
+        try:
+            fm = self.tree.fontMetrics()
+            hfm = self.tree.header().fontMetrics()
+            for col in range(2, len(self.COLS)):
+                if self.tree.isColumnHidden(col):
+                    continue
+                need = hfm.horizontalAdvance(self.COLS[col]) + 28           # header text + sort/padding room
+                for i in range(self.tree.topLevelItemCount()):
+                    need = max(need, fm.horizontalAdvance(self.tree.topLevelItem(i).text(col)) + 26)
+                need = min(need, 240)
+                if need > self.tree.columnWidth(col):
+                    self.tree.setColumnWidth(col, need)
+        except Exception:
+            pass
 
     def header_menu(self, pos):
         m = QMenu(self)
@@ -1898,6 +2095,13 @@ class MainWindow(QMainWindow):
         for k, ok, hint in (("FJ_TASKS_MAX", core.valid_tasks, "a whole number such as 4096"),
                             ("FJ_MEMORY_MAX", core.valid_memory, "a number with optional K, M, G or T, such as 8G"),
                             ("FJ_SECCOMP_EXTRA", core.valid_syscalls, "syscall names separated by commas")):
+            v = ch.get(k)
+            if v and not ok(v):
+                return f"“{v}” is not valid here. Use {hint}."
+        for k, ok, hint in (("YARA_TIMEOUT", core.valid_scan_secs, "whole seconds from 1 to 86400"),
+                            ("CAPA_TIMEOUT", core.valid_scan_secs, "whole seconds from 1 to 86400"),
+                            ("YARA_MAX_FILESIZE_MB", core.valid_scan_mb, "a whole number of MB, at least 1"),
+                            ("CAPA_MAX_MB", lambda x: core.valid_scan_mb(x, True), "a whole number of MB (0 = no limit)")):
             v = ch.get(k)
             if v and not ok(v):
                 return f"“{v}” is not valid here. Use {hint}."
@@ -2415,6 +2619,13 @@ class MainWindow(QMainWindow):
         self._relax_dlg = dlg
         dlg.show()
 
+    def _autoclear_toggled(self, on: bool):
+        self.settings.data["console_autoclear"] = bool(on)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
     def launch(self, g: core.Game, run_exe: str = ""):
         """run_exe: a file in game/ to run once instead of EXE= (a setup file); game.conf is not changed."""
         if g.name in self.procs or g.name in self.baselining:
@@ -2426,6 +2637,8 @@ class MainWindow(QMainWindow):
         if not g.exe_ready and not run_exe:
             QMessageBox.warning(self, "Executable not set", f"Set EXE= in {g.path / 'game.conf'} first.")
             return
+        if self.chk_autoclear.isChecked() and not self.procs and not self.baselining:
+            self.console.clear()    # a new run starts with an empty launcher output (not while another game is running)
         if self.xray_tab.auto_baseline:
             # snapshot game/, prefix/, home/ and the whitelisted paths first so X-Ray can show what this run changed;
             # the game starts as soon as the snapshot is saved
@@ -2654,6 +2867,27 @@ class MainWindow(QMainWindow):
             if hit:
                 self.record_attempt(g.name, *hit)
 
+    def refresh_scan_progress(self):
+        """Show or hide the scan progress bar for the selected game (see wq_core.read_scan_progress)."""
+        g = self.single()
+        p = core.read_scan_progress(g.path) if g is not None else None
+        if p is None:
+            if self.scan_row.isVisible():
+                self.scan_row.setVisible(False)
+            return
+        now = time.time()
+        val = core.scan_progress_value(p, now)
+        if val is None:
+            if self.scan_bar.maximum() != 0:
+                self.scan_bar.setRange(0, 0)           # unknown amount of work: a busy bar
+        else:
+            if self.scan_bar.maximum() != 1000:
+                self.scan_bar.setRange(0, 1000)
+            self.scan_bar.setValue(val)
+        self.scan_label.setText(core.scan_progress_text(p, now))
+        if not self.scan_row.isVisible():
+            self.scan_row.setVisible(True)
+
     def refresh_alerts(self, force: bool = False):
         self.refresh_trace()
         g = self.single()
@@ -2690,10 +2924,15 @@ class MainWindow(QMainWindow):
         self.alerts.setPlainText(text)
         self.refresh_rows()
         self.alerts.verticalScrollBar().setValue(self.alerts.verticalScrollBar().maximum())
-        self.update_badge(text)
+        self.update_badge(text, g.path)
         self.alert_title.setText(f"Monitor alerts — {g.name} / {latest.name}")
 
-    def update_badge(self, text: str):
+    def _on_taint_cleared(self):
+        self._alert_sig = None          # the badge is redrawn even though the log did not change
+        self.refresh_rows()
+        self.refresh_alerts()
+
+    def update_badge(self, text: str, game_path=None):
         n_alert, n_warn = core.count_alerts(text)
         if n_alert:
             txt, st = f"{n_alert} alert{'s' if n_alert != 1 else ''}", "bad"
@@ -2701,6 +2940,8 @@ class MainWindow(QMainWindow):
                 txt += f", {n_warn} warning{'s' if n_warn != 1 else ''}"
         elif n_warn:
             txt, st = f"{n_warn} warning{'s' if n_warn != 1 else ''}", "warn"
+        elif game_path is not None and core.taint_info(game_path):
+            txt, st = "tainted", "warn"     # nothing in this run, but the game was flagged before
         else:
             txt, st = "clean", "ok"
         self.alert_badge.setText(txt)
@@ -2991,7 +3232,7 @@ class MainWindow(QMainWindow):
         wq_debug.DebugDialog(self.qroot, self).exec()
 
     def open_settings(self):
-        d = SettingsDialog(self.settings, self)
+        d = SettingsDialog(self.settings, self, self.theme.fonts)
         if d.exec() != QDialog.DialogCode.Accepted:
             return
         new = d.values()
@@ -3082,7 +3323,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(DESKTOP_ID)           # Wayland picks the taskbar icon from wine-quarantine.desktop
     app.setWindowIcon(app_icon())                # X11, and the fallback when the menu entry is not installed
-    for font in sorted((wq_themes.ASSETS_DIR / "fonts").glob("*.ttf")):    # the Pixel theme's font
+    for font in sorted((wq_themes.ASSETS_DIR / "fonts").glob("*.[to]tf")):    # theme fonts: Pixelify Sans, and Monocraft once fetched
         QFontDatabase.addApplicationFont(str(font))
     settings = Settings()
 

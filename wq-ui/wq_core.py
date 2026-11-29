@@ -186,13 +186,19 @@ NET_BOOLS: dict[str, bool] = {
     "FJ_XEPHYR": False,
 }
 ALL_BOOLS: dict[str, bool] = {**{o.key: o.default for o in BOOL_OPTS}, **NET_BOOLS}
-TEXT_KEYS = {"FJ_NET_IFACE": "", "FJ_XEPHYR_SIZE": "", "FJ_TASKS_MAX": "", "FJ_MEMORY_MAX": "", "FJ_SECCOMP_EXTRA": ""}
+SCAN_LIMIT_KEYS = ("YARA_TIMEOUT", "YARA_MAX_FILESIZE_MB", "CAPA_TIMEOUT", "CAPA_MAX_MB")   # empty = the config.sh / built-in value
+TEXT_KEYS = {"FJ_NET_IFACE": "", "FJ_XEPHYR_SIZE": "", "FJ_TASKS_MAX": "", "FJ_MEMORY_MAX": "", "FJ_SECCOMP_EXTRA": "",
+             **{k: "" for k in SCAN_LIMIT_KEYS}}
 TEXT_HINTS = {
     "FJ_NET_IFACE": "e.g. enp5s0 or br0",
     "FJ_XEPHYR_SIZE": "WIDTHxHEIGHT",
     "FJ_TASKS_MAX": "empty = no limit, e.g. 4096",
     "FJ_MEMORY_MAX": "empty = no limit, e.g. 8G",
     "FJ_SECCOMP_EXTRA": "extra syscalls, comma separated",
+    "YARA_TIMEOUT": "empty = 300 s for the whole scan",
+    "YARA_MAX_FILESIZE_MB": "empty = 200 MB",
+    "CAPA_TIMEOUT": "empty = 120 s per file",
+    "CAPA_MAX_MB": "empty = 30 MB, 0 = no limit",
 }
 EXTRA_ARGS_KEY = "FJ_EXTRA_ARGS"      # free-form firejail options, one per line, allow-listed
 LIST_KEYS = ("FJ_NET_ALLOW", "FJ_WL_RW", "FJ_WL_RO", "FJ_DEV_BLOCK", "FJ_HOOK_PRE", "FJ_HOOK_POST", EXTRA_ARGS_KEY)
@@ -546,6 +552,96 @@ def count_alerts(text: str) -> tuple[int, int]:
     return n, sum(1 for ln in lines if "[WARN]" in ln)
 
 
+# live scan progress (written by wq-prescan.sh / wq-yara.sh through wq_progress in config.sh)
+SCAN_PROGRESS_NAME = ".scan-progress"
+SCAN_PHASES = {"static": "Static checks", "capa": "capa", "die": "Detect It Easy", "yara": "YARA"}
+_SCAN_MAX_AGE = 24 * 3600      # a status file older than this is a leftover, whatever its pid says
+_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+@dataclass(frozen=True)
+class ScanProgress:
+    phase: str
+    name: str            # display name of the phase
+    done: int
+    total: int           # 0 = unknown
+    label: str           # already cleaned; show it as plain text
+    phase_start: float   # epoch seconds
+    item_start: float    # epoch seconds of the slow item running now (a capa file), 0 = none
+    item_limit: int      # seconds that item may take, 0 = unknown
+    pid: int
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def read_scan_progress(game_path, now: float | None = None) -> ScanProgress | None:
+    """The scan running for this game, or None. None as well when the file is odd (it is written by shell scripts,
+    next to a game that may be hostile: anything that is not exactly the expected shape is ignored), when the script
+    that wrote it is gone (killed, crashed), or when it is a day old."""
+    f = Path(game_path) / "logs" / SCAN_PROGRESS_NAME
+    now = time.time() if now is None else now
+    try:
+        st = f.stat()
+        if now - st.st_mtime > _SCAN_MAX_AGE or st.st_size > 4096:
+            return None
+        line = f.read_text(encoding="utf-8", errors="replace").split("\n", 1)[0]
+    except OSError:
+        return None
+    parts = line.split("\t")
+    if len(parts) != 9 or parts[0] != "v1" or parts[1] not in SCAN_PHASES:
+        return None
+    nums = parts[2:4] + parts[5:9]
+    if not all(re.fullmatch(r"[0-9]{1,18}", n) for n in nums):
+        return None
+    done, total, pstart, istart, limit, pid = (int(n) for n in nums)
+    if not _pid_alive(pid):
+        return None
+    label = _CTRL.sub(" ", parts[4]).strip()[:120]
+    return ScanProgress(parts[1], SCAN_PHASES[parts[1]], done, total, "" if label == "-" else label,
+                        float(pstart), float(istart), limit, pid)
+
+
+def scan_progress_value(p: ScanProgress, now: float | None = None) -> int | None:
+    """0..1000 for a QProgressBar, or None when the amount of work is unknown (the bar then just shows activity).
+    While one slow item runs (a capa file with a time limit) the bar creeps through that item's share, but never
+    claims more than 90% of it: only finishing the item completes it."""
+    if p.total <= 0:
+        return None
+    now = time.time() if now is None else now
+    frac = min(p.done, p.total) / p.total
+    if p.item_start > 0 and p.item_limit > 0 and p.done < p.total:
+        frac += min(max((now - p.item_start) / p.item_limit, 0.0), 0.9) / p.total
+    return max(0, min(1000, int(frac * 1000)))
+
+
+def _fmt_secs(n: float) -> str:
+    n = max(0, int(n))
+    return f"{n // 60}:{n % 60:02d}" if n >= 60 else f"{n}s"
+
+
+def scan_progress_text(p: ScanProgress, now: float | None = None) -> str:
+    """One line for the label next to the bar: what is being scanned, and how long it has been going."""
+    now = time.time() if now is None else now
+    txt = f"{p.name}: {p.label}" if p.label else p.name
+    if p.item_start > 0 and p.item_limit > 0:
+        txt += f" · {_fmt_secs(now - p.item_start)} of up to {_fmt_secs(p.item_limit)} for this file"
+    if p.phase_start > 0:
+        txt += f" · {_fmt_secs(now - p.phase_start)} in"
+    return txt
+
+
 # game type: Windows or native Linux, guessed from what a source contains
 _WIN_STRONG = (".exe", ".bat", ".cmd", ".msi", ".lnk")
 _LIN_STRONG = (".sh", ".appimage", ".x86_64", ".x86", ".run", ".elf")
@@ -718,10 +814,41 @@ def _read_part(path: Path, tail: bool, n: int = 65536) -> str:
         return ""
 
 
+TAINT_FILE = ".tainted"   # logs/.tainted: line 1 epoch, line 2 date, line 3 why. Written by summarize-run.sh
+
+
+def taint_info(game_path: Path | str) -> tuple[float, str, str] | None:
+    """(epoch, date, why) when this game has been flagged and the taint is not cleared yet, else None."""
+    try:
+        with (Path(game_path) / "logs" / TAINT_FILE).open("rb") as f:
+            lines = f.read(2000).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    try:
+        epoch = float(lines[0].strip())
+    except ValueError:
+        epoch = 0.0
+    clean = lambda s: re.sub(r"[\x00-\x1f\x7f]+", " ", s).strip()   # noqa: E731
+    return epoch, clean(lines[1]) if len(lines) > 1 else "", clean(lines[2]) if len(lines) > 2 else ""
+
+
+def clear_taint(game_path: Path | str) -> bool:
+    """Forget the taint (after the person has looked at what was flagged). True when there was one."""
+    try:
+        (Path(game_path) / "logs" / TAINT_FILE).unlink()
+        _RUN_CACHE.pop(str(game_path), None)
+        return True
+    except OSError:
+        return False
+
+
 def last_run(game_path: Path | str) -> tuple[str, str, float]:
     """(status, short text, unix time) for the most recent run, read from the game's logs.
 
-    status is one of never, clean, notes, alert, blocked, leak. Same priority as
+    status is one of never, clean, tainted, notes, alert, blocked, leak (tainted: nothing new in this run, but the
+    game was flagged before and that is not cleared). Same priority as
     summarize-run.sh: a leak beats a blocked launch beats alerts beats warnings. The
     launch log is read from its start, because the preflight that reports a leak or a
     block runs before the game prints anything. The alert log is read from its end, the
@@ -741,17 +868,24 @@ def last_run(game_path: Path | str) -> tuple[str, str, float]:
         sig.append((p.name, st.st_mtime_ns, st.st_size) if st else None)
         if st:
             stamp = max(stamp, st.st_mtime)
+    try:
+        tst = (logs / TAINT_FILE).stat()
+        sig.append((TAINT_FILE, tst.st_mtime_ns, tst.st_size))
+    except OSError:
+        sig.append(None)
     key = str(game_path)
     sig_t = tuple(sig)
     hit = _RUN_CACHE.get(key)
     if hit and hit[0] == sig_t:
         return hit[1]
-    if not any(sig_t):
+    if not any(sig_t[:2]):
         res = ("never", "never run", 0.0)
     else:
         launch_text = strip_ansi(_read_part(l_log, tail=False)) if l_log else ""
         alert_text = _read_part(a_log, tail=True) if a_log else ""
         status, text = run_verdict(launch_text, alert_text)
+        if status == "clean" and sig_t[2] is not None and taint_info(game_path):
+            status, text = "tainted", "⚠ tainted"
         res = (status, text, stamp)
     _RUN_CACHE[key] = (sig_t, res)
     return res
@@ -924,6 +1058,18 @@ def valid_memory(s: str) -> bool:
 
 def valid_syscalls(s: str) -> bool:
     return bool(_SYSCALLS.fullmatch(s))
+
+
+# scan limits (YARA_TIMEOUT & co). wq-yara.sh / wq-prescan.sh re-check them and fall back to the default.
+_SCAN_NUM = re.compile(r"[0-9]{1,7}")
+
+
+def valid_scan_secs(s: str) -> bool:      # 1 s .. 24 h
+    return bool(_SCAN_NUM.fullmatch(s)) and 1 <= int(s) <= 86400
+
+
+def valid_scan_mb(s: str, zero_ok: bool = False) -> bool:   # YARA needs >= 1; capa takes 0 = no limit
+    return bool(_SCAN_NUM.fullmatch(s)) and (0 if zero_ok else 1) <= int(s) <= 1000000
 
 
 _EXTRA_FLAGS = {"--machine-id", "--nosound", "--novideo", "--nou2f", "--notv", "--nodvd", "--noroot"}

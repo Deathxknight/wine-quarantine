@@ -218,6 +218,9 @@ c.write_kv(ge, {k: None for k in c.MANAGED_SCALARS})
 assert ge.read_text().splitlines() == ["EXE=a.exe"]                    # "Reset to defaults" clears them too
 assert "FJ_MACHINE_ID" in c.ALL_BOOLS and c.ALL_BOOLS["FJ_MACHINE_ID"] is True
 assert set(c.TEXT_KEYS) <= set(c.TEXT_HINTS) and c.EXTRA_ARGS_KEY in c.LIST_KEYS
+assert all(k in c.TEXT_KEYS and k in c.TEXT_HINTS and k in c.MANAGED_SCALARS for k in c.SCAN_LIMIT_KEYS)
+assert c.valid_scan_secs("300") and not c.valid_scan_secs("0") and not c.valid_scan_secs("86401") and not c.valid_scan_secs("5s") and not c.valid_scan_secs("")
+assert c.valid_scan_mb("200") and not c.valid_scan_mb("0") and c.valid_scan_mb("0", True) and not c.valid_scan_mb("-1", True) and not c.valid_scan_mb("1.5")
 print("extra-option storage: ok")
 
 

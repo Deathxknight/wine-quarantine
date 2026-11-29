@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import wq_core as core
@@ -356,7 +356,11 @@ def summarize_run(run: Run) -> RunSummary:
 
 def run_history(game_path: Path | str, limit: int = 20) -> list[RunSummary]:
     """Verdicts of the last `limit` runs, oldest first."""
-    return [summarize_run(r) for r in list_runs(game_path, limit)]
+    out = [summarize_run(r) for r in list_runs(game_path, limit)]
+    t = core.taint_info(game_path)
+    if t:   # a clean run after the game was flagged is tainted, the same word the launcher summary uses
+        out = [replace(s, status="tainted", text="⚠ tainted") if s.status == "clean" and s.start >= t[0] else s for s in out]
+    return out
 
 
 def compare(prev: RunSummary | None, cur: RunSummary) -> tuple[list[str], list[str]]:
@@ -383,11 +387,11 @@ def trend_note(history: list[RunSummary], min_clean: int = 3) -> str:
     if len(history) < min_clean + 1:
         return ""
     *before, last = history
-    if last.status in ("clean", "never"):
+    if last.status in ("clean", "never", "tainted"):
         return ""
     streak = 0
     for s in reversed(before):
-        if s.status != "clean":
+        if s.status not in ("clean", "tainted"):
             break
         streak += 1
     if streak < min_clean:

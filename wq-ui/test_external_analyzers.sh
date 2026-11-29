@@ -4,6 +4,8 @@
 # analyzers read (capa: JSON with rules[].meta.namespace; diec: a "Packer:" line).
 #   bash wq-ui/test_external_analyzers.sh
 set -u
+# these tests count analyzer runs and use identical fake files: the hash caches (test_hash_cache.sh) would answer them
+export PRESCAN_CAPA_CACHE=0 CAPA_HASH_CACHE=0 YARA_HASH_CACHE=0
 unset WQ_PRESCAN WQ_PRESCAN_ALLOW
 export PRESCAN_SANDBOX=0   # these tests are about what the analyzers report; the jail has its own test (test_helper_jail.sh)
 SRC="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
@@ -156,5 +158,37 @@ mkgame dsg; mkpe "$Q/dsg/game/destroy.exe" .text "kernel32.dll=CreateFileA"
 out="$(pre dsg)"; rc=$?; has "wipe: logged" 'capa: disk-wipe' "$out"; eq "wipe alone (3): exit" 0 "$rc"
 mkgame cc2; mkpe "$Q/cc2/game/c2.exe" .text "kernel32.dll=CreateFileA"; mkpe "$Q/cc2/game/cred.exe" .text "kernel32.dll=CreateFileA"
 out="$(pre cc2)"; rc=$?; eq "c2 (2) + credential theft (3): refused" 1 "$rc"
+
+# 14. capa goes to the start exe first. It used to run in directory order, so the first ten DLLs used up the file limit and
+# the game's own exe was never looked at.
+rm -f "$ST/capa-args.log"; mkgame prio
+for i in 01 02 03 04 05 06 07 08 09 10 11 12; do mkpe "$Q/prio/game/d$i.dll" .text "kernel32.dll=CreateFileA"; done
+mkpe "$Q/prio/game/a.exe" .text "kernel32.dll=CreateFileA"
+out="$(pre prio)"; rc=$?
+has "priority: the start exe was given to capa" '/a\.exe' "$(cat "$ST/capa-args.log" 2>/dev/null)"
+n=$(wc -l < "$ST/capa-args.log"); eq "priority: still only 10 files" 10 "$n"
+has "priority: the files that were not reached are counted" '3 more program\(s\) were NOT analysed' "$out"; eq "priority: exit" 0 "$rc"
+
+# 15. capa's time is not taken out of the static-check time cap (PRESCAN_TIME_CAP): a slow capa run no longer ends the walk
+mkgame tcap; mkpe "$Q/tcap/game/slow.exe" .text "kernel32.dll=CreateFileA"; mkpe "$Q/tcap/game/z_persist.exe" .text "kernel32.dll=CreateFileA"
+mkdir -p "$Q/tcap/game/sub"; mkpe "$Q/tcap/game/sub/keylog.exe" .text "kernel32.dll=CreateFileA"
+out="$(pre tcap PRESCAN_TIME_CAP=2)"; rc=$?
+hasnt "time cap: the walk was not cut off by capa" 'stopped after' "$out"; has "time cap: the file after the slow one was still analysed" 'capa: (startup|keylogging)' "$out"
+
+# 16. per-game limits from game.conf (wq-ui "Scan limits"): CAPA_TIMEOUT is seconds per file
+mkgame ct; printf 'EXE=a.exe\nCAPA_TIMEOUT=2\n' > "$Q/ct/game.conf"; mkpe "$Q/ct/game/slow.exe" .text "kernel32.dll=CreateFileA"
+out="$(pre ct)"; has "CAPA_TIMEOUT=2 in game.conf cuts capa off" 'ran out of time: 2s per file' "$out"
+printf 'EXE=a.exe\nCAPA_TIMEOUT=30\n' > "$Q/ct/game.conf"
+out="$(pre ct)"; hasnt "CAPA_TIMEOUT=30 lets the slow file finish" 'ran out of time' "$out"; has "...and it was analysed" 'capa: analysed 1 PE' "$out"
+printf 'EXE=a.exe\nCAPA_TIMEOUT=abc\n' > "$Q/ct/game.conf"
+out="$(pre ct)"; has "bad CAPA_TIMEOUT is reported and ignored" "ignoring CAPA_TIMEOUT='abc'" "$out"
+
+# 17. only the newest YARA log is read back: an old match no longer keeps scoring every later launch
+mkgame ylog; mkpe "$Q/ylog/game/a.exe" .text "kernel32.dll=CreateFileA"
+echo "RANSOMWARE_X $Q/ylog/game/gone.exe" > "$Q/ylog/logs/yara-20200101-000000.log"; touch -d '2 days ago' "$Q/ylog/logs/yara-20200101-000000.log"
+: > "$Q/ylog/logs/yara-20200102-000000.log"
+out="$(pre ylog)"; hasnt "old YARA log is not counted" 'YARA flagged ransomware' "$out"
+echo "RANSOMWARE_X $Q/ylog/game/a.exe" > "$Q/ylog/logs/yara-20200102-000000.log"
+out="$(pre ylog)"; has "the newest YARA log still is" 'YARA flagged ransomware' "$out"
 
 echo; echo "$PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

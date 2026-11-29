@@ -15,6 +15,10 @@ out="${@: -1}"; ins=(); for a in "${@:1:$#-1}"; do case "$a" in -d|*=*) ;; *) in
 [ "${#ins[@]}" -ge 1 ] || exit 1
 for f in "${ins[@]}"; do
   if grep -q BROKEN "$f" 2>/dev/null; then echo "$f(3): error: syntax error, unexpected end of file"; exit 1; fi
+  # like the real yarac: an include is looked up next to the including file
+  while IFS= read -r inc; do
+    [ -f "$(dirname "$f")/$inc" ] || { echo "$f(5): error: can't open include file: $inc"; exit 1; }
+  done < <(sed -n 's/^[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$f")
 done
 if [ "${#ins[@]}" -gt 1 ] && grep -q DUPE "${ins[@]}" 2>/dev/null; then echo "error: duplicated rule identifier"; exit 1; fi
 : > "$out"
@@ -49,6 +53,27 @@ echo 'include "./x.yar"' > "$R/rules/malware_index.yar"
 D0="$T/out0"; YARAC="$T/yarac" "$HERE/wq-yara-build.sh" "$D0" "$R/signature-base" "$R/rules" >/dev/null 2>&1
 grep -q "malware_index.yar: index file" "$D0/SKIPPED.txt" && ok "index files skipped and listed" || bad "index files skipped and listed"
 rm -f "$R/rules/malware_index.yar"
+
+# an index file whose name the patterns miss ("(copy 1)"): found by its content, not compiled, not copied
+mkdir -p "$R/rules/antidebug"
+echo 'rule antidebug1 { condition: true }' > "$R/rules/antidebug/antidebug1.yar"
+echo 'include "./antidebug/antidebug1.yar"' > "$R/rules/antidebug_index (copy 1).yar"
+D6="$T/out6"; YARAC="$T/yarac" "$HERE/wq-yara-build.sh" "$D6" "$R/signature-base" "$R/rules" >/dev/null 2>&1
+grep -q "antidebug_index (copy 1).yar: index file" "$D6/SKIPPED.txt" && ok "index file with a copy suffix is skipped by content" || bad "index file with a copy suffix is skipped by content"
+[ ! -e "$D6/rules/antidebug_index (copy 1).yar" ] && ok "...and not copied into the build" || bad "...and not copied into the build"
+[ -f "$D6/rules.yarc" ] && ok "...so the combined ruleset still compiles" || bad "...so the combined ruleset still compiles"
+rm -f "$R/rules/antidebug_index (copy 1).yar"
+
+# a rule file that compiles in the source tree but includes something that is left out of the build: dropped and listed
+# instead of breaking the combined compile (and with it every scan)
+mkdir -p "$R/rules/malware/deprecated"
+echo 'rule helper_old { condition: true }' > "$R/rules/malware/deprecated/helper.yar"
+printf 'include "./deprecated/helper.yar"\nrule uses_helper { condition: true }\n' > "$R/rules/malware/uses_helper.yar"
+D7="$T/out7"; YARAC="$T/yarac" "$HERE/wq-yara-build.sh" "$D7" "$R/signature-base" "$R/rules" >"$T/log7" 2>&1
+grep -q "uses_helper.yar: does not compile once copied" "$D7/SKIPPED.txt" && ok "file whose include was left out is listed" || bad "file whose include was left out is listed"
+[ ! -e "$D7/rules/malware/uses_helper.yar" ] && ok "...and removed from the build" || bad "...and removed from the build"
+[ -f "$D7/rules.yarc" ] && ok "...the combined ruleset compiles without it" || bad "...the combined ruleset compiles without it"
+rm -rf "$R/rules/malware/deprecated" "$R/rules/malware/uses_helper.yar"
 
 # combined failure: duplicate rule names across files -> no .yarc, per-file fallback kept
 echo 'rule only_in_combined { condition: true } // DUPE' > "$R/rules/malware/dupe.yar"

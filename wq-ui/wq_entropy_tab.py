@@ -901,7 +901,7 @@ class EntropyTab(QWidget):
         self.lst.clear()
         for r in self.regions[:500]:
             self.lst.addItem(f"{_hex(r.offset)}   {r.length:,} bytes   avg {r.avg:.2f}")
-        more = f" (showing 500)" if len(self.regions) > 500 else ""
+        more = " (showing 500)" if len(self.regions) > 500 else ""
         self.lbl_runs.setText(f"Flagged runs: {len(self.regions)}{more}")
         if self.an is not None:
             self.status.setText(f"{self.an.blocks:,} blocks · {len(self.regions)} flagged run"

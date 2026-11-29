@@ -20,7 +20,7 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QTextOption
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFrame, QGroupBox, QHBoxLayout, QLabel, QListWidget,
-                               QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QToolTip, QVBoxLayout,
+                               QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QToolTip, QVBoxLayout,
                                QWidget)
 
 import wq_core as core
@@ -30,7 +30,7 @@ import wq_runlog as runlog
 # status words used across wq-ui -> theme token
 TOKEN = {"ok": "ok", "warn": "warn", "bad": "error", "muted": "on_surface_variant"}
 LEVEL_TOKEN = {"INFO": "on_surface_variant", "WARN": "warn", "ALERT": "error"}
-RUN_TOKEN = {"clean": "ok", "notes": "warn", "alert": "error", "blocked": "error", "leak": "error",
+RUN_TOKEN = {"clean": "ok", "tainted": "warn", "notes": "warn", "alert": "error", "blocked": "error", "leak": "error",
              "never": "on_surface_variant"}
 
 
@@ -578,6 +578,8 @@ class RunsTab(QWidget):
     """Everything about how a game's runs went: history, the sandbox check, the timeline and
     what is different from the run before. Reads the logs the launcher already writes."""
 
+    taint_cleared = Signal()
+
     def __init__(self, theme):
         super().__init__()
         self.theme = theme
@@ -609,6 +611,22 @@ class RunsTab(QWidget):
         self.combo.currentIndexChanged.connect(self._combo_changed)
         head.addWidget(self.combo)
         v.addLayout(head)
+
+        # shown only while the game is tainted: flagged by an earlier run and not cleared yet
+        self.taint_row = QWidget()
+        tr = QHBoxLayout(self.taint_row)
+        tr.setContentsMargins(0, 0, 0, 0)
+        self.taint_label = QLabel()
+        self.taint_label.setWordWrap(True)
+        self.taint_label.setTextFormat(Qt.TextFormat.RichText)
+        tr.addWidget(self.taint_label, 1)
+        self.taint_btn = QPushButton("Clear taint")
+        self.taint_btn.setToolTip("Do this once you have looked at what was flagged and are happy to trust the game again.\n"
+                                  "Until then a run that flags nothing is shown as TAINTED, not clean.")
+        self.taint_btn.clicked.connect(self._clear_taint)
+        tr.addWidget(self.taint_btn)
+        self.taint_row.setVisible(False)
+        v.addWidget(self.taint_row)
 
         self.strip = HistoryStrip(theme)
         self.strip.picked.connect(self._pick_run)
@@ -689,6 +707,7 @@ class RunsTab(QWidget):
         if g is None:
             self._show_none("Select one game to see its runs.")
             return
+        self._update_taint()
         keep_stamp = self.history[self.cur].run.stamp if keep and 0 <= self.cur < len(self.history) else None
         self.history = runlog.run_history(g.path, 20)
         self.title.setText(f"Runs of {g.name}")
@@ -711,7 +730,29 @@ class RunsTab(QWidget):
         self.strip.set_history(self.history, idx)
         self._select(idx)
 
+    def _update_taint(self):
+        t = core.taint_info(self.game.path) if self.game is not None else None
+        self.taint_row.setVisible(bool(t))
+        if not t:
+            return
+        _epoch, when, why = t
+        w = _hex(self.theme, "warn")
+        self.taint_label.setText(f'<span style="color:{w}"><b>TAINTED</b></span> — flagged {_esc(when) or "earlier"}'
+                                 + (f": {_esc(why)}" if why else "")
+                                 + ". Runs that flag nothing are shown as tainted, not clean, until you clear this.")
+
+    def _clear_taint(self):
+        if self.game is None:
+            return
+        if QMessageBox.question(self, "Clear taint", f"Clear the taint on {self.game.name}?\n\nDo this after you have looked at what "
+                                "was flagged. A later run that flags nothing will then show as clean again.") != QMessageBox.StandardButton.Yes:
+            return
+        if core.clear_taint(self.game.path):
+            self.refresh(keep=True)
+            self.taint_cleared.emit()
+
     def _show_none(self, text: str):
+        self._update_taint()
         self.combo.blockSignals(True)
         self.combo.clear()
         self.combo.blockSignals(False)

@@ -176,6 +176,8 @@ def finish_message(name: str, verdict: str, vtext: str, code: int, notify_clean:
     if verdict in ("alert", "blocked", "leak"):
         head = {"alert": "alerts", "blocked": "launch blocked", "leak": "possible leak"}[verdict]
         return f"{name} ended: {head}", clean(vtext) or "See the Runs tab.", "critical"
+    if verdict == "tainted":
+        return f"{name} ended: tainted", "Nothing new this run, but this game was flagged before. See the Runs tab.", "normal"
     if verdict == "notes":
         return f"{name} ended with warnings", clean(vtext) or "See the Runs tab.", "normal"
     if notify_clean and verdict == "clean":

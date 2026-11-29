@@ -93,7 +93,7 @@ check(active() == "Custom", "a manual change flips the preset to Custom")
 win._apply_preset("Strict"); win._apply_preset("Balanced")
 win.relaxed_only.setChecked(True)
 vis = [b.key for g in win.groups for b in g.boxes if not b.isHidden()]
-check(set(vis) == {"FJ_GAME_RO", "FJ_RESTRICT_NS", "FJ_NOSOUND"}, f"Relaxed only shows just those: {vis}")
+check(set(vis) == {"FJ_GAME_RO", "FJ_RESTRICT_NS", "FJ_NOSOUND", "FJ_MEMFD", "FJ_MDWX"}, f"Relaxed only shows just those: {vis}")
 check(not next(g for g in win.groups if g.title_text == "Monitoring").isVisibleTo(win), "groups with nothing relaxed hide")
 win.relaxed_only.setChecked(False)
 win.search.setText("webcam")

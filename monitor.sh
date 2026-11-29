@@ -436,6 +436,41 @@ if [ "$MODE" = wine ] && [ "${#WATCH_PATHS[@]}" -gt 0 ]; then
   INOTIFY_PID=$!
 fi
 
+# Runtime checks the loops here cannot do (wq-livewatch.py): files dropped into AppData/Temp/ProgramData and the
+# sub-folders of the game, executables mapped from a temporary folder, and registry persistence compared with how
+# it was when the run started. It prints "LEVEL<TAB>message" lines; each one goes through log(), so an ALERT kills the
+# sandbox like every other rule. LIVEWATCH=0 (config.sh or game.conf) turns it off; LIVEWATCH_CHECKS picks parts;
+# LIVEWATCH_SCORE=1 adds its findings to this run's score (.run-score) for the next pre-launch scan.
+lw_get() {   # lw_get KEY DEFAULT: game.conf, then the default profile, then DEFAULT
+  if declare -F _wq_get >/dev/null 2>&1; then _wq_get "$GAMEDIR" "$1" "$2"
+  else local v; v="$(read_game_conf "$GAMEDIR" "$1" 2>/dev/null || true)"; printf '%s' "${v:-$2}"; fi
+}
+LIVEWATCH_PID=""
+if [ "$MODE" = wine ] && [ "$(lw_get LIVEWATCH "${LIVEWATCH:-1}")" = 1 ]; then
+  if command -v python3 >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/wq-livewatch.py" ]; then
+    LW_CHECKS="$(lw_get LIVEWATCH_CHECKS "${LIVEWATCH_CHECKS:-drops,modules,registry,procs}")"
+    LW_PROCS="$(lw_get LIVEWATCH_PROCS "${LIVEWATCH_PROCS:-warn}")"
+    case "$LW_PROCS" in warn|alert) ;; off) LW_CHECKS="${LW_CHECKS//procs/}" ;; *) LW_PROCS=warn ;; esac
+    LW_ARGS=(--prefix "$PREFIX" --game "$GAMEBIN" --root-pid "$FIREJAIL_PID" --interval "${LIVEWATCH_INTERVAL:-3}"
+             --checks "$LW_CHECKS" --proc-level "$LW_PROCS" --proc-re "$SUSPICIOUS_PROCS")   # the same name rule as below
+    [ "$PREFIX_FRESH" -eq 1 ] && LW_ARGS+=(--fresh)
+    [ "$(lw_get LIVEWATCH_SCORE "${LIVEWATCH_SCORE:-1}")" = 1 ] && LW_ARGS+=(--score-file "$RUN_SCORE")
+    (
+      python3 "$SCRIPT_DIR/wq-livewatch.py" "${LW_ARGS[@]}" 2>"$GAMEDIR/logs/.livewatch.err" |
+      while IFS=$'\t' read -r lwl lwm; do
+        case "$lwl" in ALERT|WARN|INFO) log "$lwl" "$lwm" ;; esac
+      done
+      lw_rc="${PIPESTATUS[0]}"
+      if [ "$lw_rc" -ne 0 ] && kill -0 "$FIREJAIL_PID" 2>/dev/null; then
+        log WARN "Runtime checks (wq-livewatch) stopped while the game was running (exit $lw_rc, see logs/.livewatch.err). Dropped-file, loaded-module and registry-persistence checks are OFF for the rest of this run."
+      fi
+    ) &
+    LIVEWATCH_PID=$!
+  else
+    log WARN "Runtime checks (wq-livewatch) are OFF: python3 or wq-livewatch.py not found"
+  fi
+fi
+
 # process-tree watcher
 declare -A PPID_OF
 declare -A CHILDREN
@@ -789,6 +824,12 @@ if [ "$MODE" = native ]; then
     off) ;;   # already logged as a WARN
     *) log INFO "Monitor coverage: no process inside the jail was reachable (the run was too short?), so the game's /tmp was not watched in this run" ;;
   esac
+fi
+# let the runtime checks finish (they look at the registry once more as the game exits), then stop them
+if [ -n "$LIVEWATCH_PID" ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do kill -0 "$LIVEWATCH_PID" 2>/dev/null || break; sleep 0.5; done
+  pkill -P "$LIVEWATCH_PID" 2>/dev/null
+  kill "$LIVEWATCH_PID" 2>/dev/null
 fi
 # logged before the final flush: afterwards nothing would write it to the alert log any more
 log INFO "Game process ended. Full log: $ALERTLOG"
