@@ -387,7 +387,7 @@ has "AppImage runs with APPIMAGE_EXTRACT_AND_RUN=1" 'appimage-mode=1' "$out"
 # creating a native game: names with a newline are refused (new-quarantine.sh already did this)
 out="$(WQ_SKIP_SCAN=1 "$Q/wq-ui/new-native.sh" $'bad\nname' 2>&1)"; rc=$?
 [ "$rc" -ne 0 ] && ok || fail "new-native.sh refuses a newline in the name"
-[ ! -e "$Q/bad"* ] 2>/dev/null && ok || fail "no folder left behind by a refused name"
+[ -z "$(compgen -G "$Q/bad*")" ] && ok || fail "no folder left behind by a refused name"
 
 echo "== audit fixes: content-based file rules, temp dirs, kernel-name shells, first-sight judging, home inventory, summary"
 # 1+2: what a file IS, not what it is called

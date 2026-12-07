@@ -115,10 +115,10 @@ def download(url, auth_key):
                 out.write(chunk)
     except urllib.error.HTTPError as exc:
         os.unlink(tmp)
-        raise RuntimeError("%s answered HTTP %s %s" % (url.split("/")[2], exc.code, exc.reason))
+        raise RuntimeError("%s answered HTTP %s %s" % (url.split("/")[2], exc.code, exc.reason)) from exc
     except urllib.error.URLError as exc:
         os.unlink(tmp)
-        raise RuntimeError("cannot reach %s (%s)" % (url.split("/")[2], exc.reason))
+        raise RuntimeError("cannot reach %s (%s)" % (url.split("/")[2], exc.reason)) from exc
     except BaseException:
         os.unlink(tmp)
         raise

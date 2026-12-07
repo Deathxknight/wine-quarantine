@@ -30,3 +30,9 @@ _umu-data/
 /_sandbox-test/
 .sandbox-tests/
 /.trash/
+.wq-bait
+.wq-bait.new
+*.pyc
+/_sandbox-shell/
+.xauth
+AI-NOTES.md

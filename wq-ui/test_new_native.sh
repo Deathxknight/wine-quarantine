@@ -5,7 +5,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 cp -r "$HERE/.." "$T/q"; mkdir "$T/bin"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/firejail"; chmod +x "$T/bin/firejail"
-export PATH="$T/bin:$PATH" WQ_SKIP_SCAN=1 WQ_XRAY_BASELINE=0
+export PATH="$T/bin:$PATH" WQ_SKIP_SCAN=1 WQ_XRAY_BASELINE=0 WQ_LUTRIS_SYNC=0
 fail=0
 check() { # name want
   got="$(grep '^EXE=' "$T/q/$1/game.conf" | cut -d= -f2-)"

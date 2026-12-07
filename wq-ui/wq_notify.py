@@ -49,7 +49,10 @@ def notify_args(title: str, body: str, urgency: str = "normal") -> list[str]:
     urgency = urgency if urgency in ("low", "normal", "critical") else "normal"
     icon = {"critical": "dialog-error", "normal": "dialog-warning"}.get(urgency, "dialog-information")
     ms = {"critical": 20000, "normal": 10000}.get(urgency, 6000)
-    return ["notify-send", "-a", APP, "-u", urgency, "-i", icon, "-t", str(ms), "--",
+    # "critical" only decides the icon and how long it stays up. It is never sent as the notification's urgency:
+    # desktops (KDE, GNOME, dunst, swaync...) let urgency=critical through Do Not Disturb, and an alert here must not.
+    wire = "normal" if urgency == "critical" else urgency
+    return ["notify-send", "-a", APP, "-u", wire, "-i", icon, "-t", str(ms), "--",
             clean(title, 80), clean(body, 240)]
 
 

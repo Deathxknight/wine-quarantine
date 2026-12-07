@@ -149,6 +149,9 @@ rm "$Q/av/game/bad.dat"; out="$(pre av)"; rc=$?; eq "removing the file clears it
 touch -d '40 days ago' "$DB/main.cvd"; out="$(pre clean)"; rc=$?
 eq "signatures 40 days old refuse the launch" 1 "$rc"; has "and tell you how to fix it" 'freshclam' "$out"
 out="$(PRESCAN_DB_BLOCK_DAYS=60 pre clean)"; eq "PRESCAN_DB_BLOCK_DAYS raises the limit" 0 "$?"
+mkgame noclam; cp "$Q/clean/game/a.exe" "$Q/noclam/game/a.exe"; echo CLAM_SCAN=0 >> "$Q/noclam/game.conf"
+out="$(pre noclam)"; rc=$?; eq "old signatures do not refuse a game with ClamAV switched off" 0 "$rc"
+hasnt "and no stale-signature alert is logged for it" 'freshclam|signatures are' "$out"
 touch "$DB/main.cvd"
 mkgame enc; cp "$Q/clean/game/a.exe" "$Q/enc/game/a.exe"; echo x > "$Q/enc/game/pw.zip"
 cat > "$T/clamscan2" <<'EOS'

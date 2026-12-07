@@ -1,5 +1,4 @@
 """Tests for wq_runlog (timeline, history, pre-flight, network hosts). No Qt, no firejail."""
-import json
 import sys
 import tempfile
 import time
@@ -156,6 +155,12 @@ assert R.compare(h[-3], h[-2]) == ([], [])
 new, gone = R.compare(h[-1], h[-2])
 assert new == [] and gone == ["Suspicious process: curl pid=99 cmd=curl x"]
 assert R.compare(None, h[0])[0] == [h[0].findings_raw[0]]
+# the "running at that moment" list on a bait line changes every run: the same bait warning is not new/gone
+_a = "Bait folder listed: prefix/x/Telegram Desktop/tdata (chat session tokens) - running at that moment: python3, pa"
+_b = "Bait folder listed: prefix/x/Telegram Desktop/tdata (chat session tokens) - running at that moment: setup.exe"
+assert R._norm(_a) == R._norm(_b) and R._norm(_a) != R._norm("Bait file opened: prefix/x/Telegram Desktop/tdata")
+# findings keep their log level, so the Runs tab can tell a WARN from an ALERT
+assert all(h[-1].level_of(m) in ("WARN", "ALERT") for m in h[-1].findings_raw) and h[-1].level_of("not a finding") == ""
 assert R.trend_note(h) == ""                                  # earlier runs had notes, not a clean streak
 assert R.trend_note(h[:2]) == ""                              # too short
 

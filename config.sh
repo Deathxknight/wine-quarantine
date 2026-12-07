@@ -4,8 +4,37 @@
 
 QROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# shellcheck source=/dev/null
-[ -f "$QROOT/config.local.sh" ] && . "$QROOT/config.local.sh"
+# config.local.sh is sourced as shell code, and the launchers run it outside the sandbox. Anyone who can
+# write to it (or swap it for a symlink) runs code as you on the next launch, so it is only loaded when it
+# is a plain file that belongs to you or root and that nobody else can write. A file that fails the check
+# stops the launch with the fix, instead of being skipped quietly. WQ_TRUST_CONFIG=0 turns the check off.
+wq_config_trusted() {   # wq_config_trusted <file>  -> 0 if it is safe to source; prints why not on stderr
+  local f="$1" owner mode gid mygid
+  if [ -L "$f" ]; then echo "is a symlink" >&2; return 1; fi
+  [ -f "$f" ] || { echo "is not a regular file" >&2; return 1; }
+  read -r owner mode gid < <(stat -c '%u %a %g' -- "$f" 2>/dev/null) || { echo "cannot be inspected" >&2; return 1; }
+  if [ "$owner" != "$(id -u)" ] && [ "$owner" != 0 ]; then echo "belongs to user id $owner" >&2; return 1; fi
+  mode=$((8#$mode))
+  if (( mode & 0002 )); then echo "is writable by everyone" >&2; return 1; fi
+  mygid="$(id -g)"
+  # group-writable is fine when the group is yours alone (Fedora and Ubuntu create files that way)
+  if (( mode & 0020 )) && [ "$gid" != "$mygid" ]; then echo "is writable by group $gid" >&2; return 1; fi
+  return 0
+}
+
+if [ -e "$QROOT/config.local.sh" ] || [ -L "$QROOT/config.local.sh" ]; then
+  if [ "${WQ_TRUST_CONFIG:-1}" = 0 ] || _why="$(wq_config_trusted "$QROOT/config.local.sh" 2>&1)"; then
+    # shellcheck source=/dev/null
+    . "$QROOT/config.local.sh"
+  else
+    echo "FATAL: not loading $QROOT/config.local.sh: it $_why." >&2
+    echo "       It runs as code, so only you or root may own or write it. Fix with:" >&2
+    echo "         chown \"\$USER\" \"$QROOT/config.local.sh\" && chmod go-w \"$QROOT/config.local.sh\"" >&2
+    unset _why
+    return 1 2>/dev/null || exit 1
+  fi
+  unset _why
+fi
 
 detect_steam_root() {
   local c
@@ -137,6 +166,7 @@ LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
 # export PRESCAN_EXTERNAL_TIMEOUT=120    # seconds per file
 # export PRESCAN_EXTERNAL_WORKERS=auto   # files analysed at once: a number (1-16) or auto = half the CPU cores,
 #                                        #   at most 4, one per ~1.5 GB of free RAM. 1 = one at a time
+# export PRESCAN_STRINGS_WORKERS=auto    # processes for the string scan of game files: a number (1-16; 1 = one at a time) or auto = half the CPU cores, at most 6
 # export PRESCAN_CAPA_TIMEOUT=           # seconds per file for capa only (empty = PRESCAN_EXTERNAL_TIMEOUT)
 # export PRESCAN_CAPA_MAX_MB=30          # biggest file given to capa (0 = no limit)
 # (the result cache is CAPA_HASH_CACHE above)
@@ -162,7 +192,11 @@ LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
 # export WQ_NOGROUPS_STRICT=1            # 0 = a missing --nogroups effect (NVIDIA) is reported as DEGRADED, not a refusal
 # export WQ_EXTRACT_SANDBOX=1            # archive extraction runs in the jail; 0 = on the host (not advised)
 # export WQ_EXTRACT_TIMEOUT=02:00:00     # longest an extraction may take (hh:mm:ss)
+# export WQ_EXTRACT_MAX_GB=200           # stop unpacking when the files pass this size (0 = no cap); guards against zip bombs
+# export WQ_EXTRACT_MIN_FREE_GB=2        # ...or when the disk is down to this much free space (0 = no check)
+# export WQ_TRUST_CONFIG=1               # 0 = load config.local.sh even if others can write it (not advised)
 # export WQ_XRAY_BASELINE=1              # 0 = do not take the X-Ray file baseline before the first scan
+# export WQ_LUTRIS_SYNC=1                # 0 = removing a game does not take it out of Lutris
 # export MONITOR_KILL=1                  # 0 = alerts are logged but do not stop the sandbox (per game or in profile.defaults.conf)
 
 # --- Install and display ---------------------------------------------------------------------------
@@ -211,7 +245,8 @@ declare -p BLACKLIST_PATHS >/dev/null 2>&1 || BLACKLIST_PATHS=()
 # this list (syslog ... kcmp) is the part of that default list that no game needs and that is safe for Wine/Proton:
 # kernel log reads (a KASLR leak), legacy port I/O, clock stepping, fanotify and cross-process fd comparison.
 # mount/umount2/ptrace/process_vm_* are left to the per-game profile on purpose: Proton's container needs mount,
-# and some Wine programs read other processes' memory.
+# and some Wine programs read other processes' memory. The Strict preset in wq-ui puts
+# ptrace,process_vm_readv,process_vm_writev into FJ_SECCOMP_EXTRA for that game (the other presets take them out).
 : "${SECCOMP_DROP:=add_key,request_key,keyctl,init_module,finit_module,delete_module,kexec_load,kexec_file_load,reboot,swapon,swapoff,acct,quotactl,open_by_handle_at,perf_event_open,userfaultfd,io_uring_setup,io_uring_enter,io_uring_register,bpf,syslog,sysfs,iopl,ioperm,adjtimex,clock_adjtime,fanotify_init,kcmp}"
 
 declare -p QUARANTINE_FIREJAIL_ARGS >/dev/null 2>&1 || QUARANTINE_FIREJAIL_ARGS=(
@@ -468,7 +503,9 @@ build_whitelist_args() {
     printf -- '--read-write=%s\n' "$(readlink -f "$umudata")"
   fi
 
-  for f in verify-sandbox.sh verify-sandbox.sha256 _umu-run-wrapper; do
+  # _join-inside.sh: what the Shell / CMD buttons run INSIDE the jail (firejail --join). It must sit in the launcher
+  # root: a file in a subfolder gets a 0400 placeholder folder around it in the jail and cannot be read.
+  for f in verify-sandbox.sh verify-sandbox.sha256 _umu-run-wrapper _join-inside.sh; do
     [ -f "$qroot/$f" ] || continue
     printf -- '--whitelist=%s\n' "$qroot/$f"
     printf -- '--read-only=%s\n' "$qroot/$f"

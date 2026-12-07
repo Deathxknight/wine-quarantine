@@ -91,6 +91,27 @@ out="$(WQ_RUNTIME_DIR="$T/rt" run EXE=a.exe FJ_BLOCK_SOCKETS=0)"
 # $T/rt itself is a neighbour of the game folder (hidden by the neighbour rule), so test its children
 grep -qF -- "$T/rt/" <<<"$out" && bad "FJ_BLOCK_SOCKETS=0 still blacklisted runtime sockets" || ok "FJ_BLOCK_SOCKETS=0 turns the runtime socket blacklist off"
 
+# sound: the runtime dir is hidden as a whole, which also hid PipeWire's and PulseAudio's sockets and left every game
+# silent. They are let through with --whitelist (firejail swaps the dir for a tmpfs holding only them), but only after a
+# trial run of firejail shows the dir inside the jail holds exactly those entries; otherwise the whole dir is blacklisted.
+mkdir -p "$T/rt2/pulse" "$T/fjgood" "$T/fjbad"; touch "$T/rt2/pipewire-0" "$T/rt2/bus"   # bus: the kind of socket that must stay hidden
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in --whitelist=*) basename "${a#--whitelist=}" ;; esac; done\n' > "$T/fjgood/firejail"
+printf '#!/bin/sh\nls -A "$T_RT" 2>/dev/null\nexit 0\n' > "$T/fjbad/firejail"
+chmod +x "$T/fjgood/firejail" "$T/fjbad/firejail"
+out="$(PATH="$T/fjgood:$PATH" WQ_RUNTIME_DIR="$T/rt2" run EXE=a.exe)"
+{ grep -qxF -- "ARG --whitelist=$T/rt2/pulse" <<<"$out" && grep -qxF -- "ARG --whitelist=$T/rt2/pipewire-0" <<<"$out"; } \
+  && ok "audio sockets in the runtime dir are let through" || bad "audio sockets not whitelisted"
+grep -qxF -- "ARG --blacklist=$T/rt2" <<<"$out" && bad "runtime dir is blacklisted whole although the audio sockets were let through" \
+  || ok "...in place of blacklisting the whole runtime dir"
+out="$(PATH="$T/fjgood:$PATH" WQ_RUNTIME_DIR="$T/rt2" run EXE=a.exe FJ_NOSOUND=1)"
+{ grep -qxF -- "ARG --blacklist=$T/rt2" <<<"$out" && ! grep -qF -- "--whitelist=$T/rt2" <<<"$out"; } \
+  && ok "Block audio hides the whole runtime dir again" || bad "Block audio still let the audio sockets through"
+out="$(PATH="$T/fjbad:$PATH" T_RT="$T/rt2" WQ_RUNTIME_DIR="$T/rt2" run EXE=a.exe)"
+{ grep -qxF -- "ARG --blacklist=$T/rt2" <<<"$out" && ! grep -qF -- "--whitelist=$T/rt2" <<<"$out"; } \
+  && ok "a firejail that does not hide the rest of the runtime dir: whole dir stays blacklisted" || bad "unverified audio whitelist was used"
+grep -q 'no sound' "$T/err" && ok "...and says the game will have no sound" || bad "silent fallback"
+rm -rf "$T/rt2" "$T/fjgood" "$T/fjbad"
+
 # xephyr mode should hide the wayland sockets too (exact paths, .lock included)
 mkdir -p "$T/bin" "$T/xdg"; printf '#!/bin/sh\n' > "$T/bin/Xephyr"; chmod +x "$T/bin/Xephyr"
 # stub firejail so the result doesn't depend on whatever is installed here (new firejail by default)
@@ -290,6 +311,24 @@ for pair in FJ_NOGROUPS:--nogroups FJ_PRIVATE_DEV:--private-dev FJ_NOINPUT:--noi
     out="$(run EXE=a.exe "$k=0")"
     grep -qx -- "ARG $f" <<<"$out" && bad "$k=0 still passes $f" || ok "$k=0 drops $f"
 done
+
+# FJ_NO_GPU: off by default; on adds --no3d and software rendering, and a profile's own copy is not duplicated
+out="$(run EXE=a.exe)"
+grep -qx -- 'ARG --no3d' <<<"$out" && bad "--no3d present without FJ_NO_GPU" || ok "GPU stays visible by default"
+out="$(run EXE=a.exe FJ_NO_GPU=1)"
+grep -qx -- 'ARG --no3d' <<<"$out" && grep -qx -- 'ARG --nogroups' <<<"$out" && grep -qx -- 'ARG --env=LIBGL_ALWAYS_SOFTWARE=1' <<<"$out" \
+    && grep -qx -- 'ARG --env=PROTON_USE_WINED3D=1' <<<"$out" && ok "FJ_NO_GPU=1 adds --no3d and software rendering, keeps --nogroups" \
+    || bad "FJ_NO_GPU=1 did not add the GPU-off flags"
+[ "$(grep -c -- '--no3d' <<<"$out")" -eq 1 ] && ok "--no3d is not duplicated" || bad "--no3d duplicated"
+
+# FJ_UMU_RO: read-only args for the umu data folder, only when asked for and only if the folder exists
+mkdir -p "$T/umu"
+ur() { bash -c 'QROOT="$1"; . "$2/profile.sh"; GAMEDIR="$1/G"; profile_umu_ro_args "$3"' _ "$T" "$HERE" "$T/umu" 2>/dev/null; }
+printf 'EXE=a.exe\n' > "$T/G/game.conf"
+[ -z "$(ur)" ] && ok "umu data stays writable by default" || bad "umu data read-only without FJ_UMU_RO"
+printf 'EXE=a.exe\nFJ_UMU_RO=1\n' > "$T/G/game.conf"
+[ "$(ur)" = "--read-only=$(readlink -f "$T/umu")" ] && ok "FJ_UMU_RO=1 makes umu data read-only" || bad "FJ_UMU_RO=1 gave no --read-only for umu data"
+printf 'EXE=a.exe\n' > "$T/G/game.conf"
 
 # a project folder with lots of siblings (many games/files next to this one) must still produce
 # a SHORT argument list: this is the exact bug firejail hit as "too many arguments: argc (N) >=

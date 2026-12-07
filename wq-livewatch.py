@@ -44,7 +44,6 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
 
 EXEC_EXT = {".exe", ".dll", ".scr", ".com", ".pif", ".sys"}
 # .js and .lnk/.url are left out on purpose: Electron/CEF launchers write thousands of .js files to AppData, and
@@ -133,6 +132,16 @@ class Ctx:
         self.prefix = prefix.rstrip("/")
         self.drive = self.prefix + "/drive_c"
         self.game = game.rstrip("/") if game else None
+        self.ready_file = ""
+
+    def signal_ready(self) -> None:
+        """monitor.sh waits for this file before it starts the decoy-folder watch: inotifywait -r opens every folder
+        while it sets its watches up, and that is not the program listing the decoy folders."""
+        if self.ready_file:
+            try:
+                open(self.ready_file, "w").close()
+            except OSError:
+                pass
 
     def where(self, path: str) -> str | None:
         """A label for the places that matter, or None for everywhere else."""
@@ -143,7 +152,7 @@ class Ctx:
         parts = [p.lower() for p in path[len(self.drive) + 1:].split("/") if p]
         if not parts:
             return None
-        if "startup" in parts:
+        if ("start menu" in parts and "startup" in parts[parts.index("start menu"):]) or parts[0:1] == ["users"] and parts[2:3] == ["startup"]:
             return "startup"                      # monitor.sh's own Startup rule already covers these
         if parts[0] == "windows":
             sub = parts[1:3]
@@ -269,19 +278,32 @@ def drops_thread(ctx: Ctx, out: Out, stop: threading.Event, holder: dict) -> Non
     paths = watch_paths(ctx)
     if exe is None:
         out.emit("WARN", "inotifywait not found: dropped-file watching in AppData/Temp/ProgramData is OFF for this run")
+        ctx.signal_ready()
         return
     if not paths:
         out.emit("INFO", "livewatch: no AppData/Temp/ProgramData folder exists yet in this prefix; nothing to watch for drops")
+        ctx.signal_ready()
         return
-    cmd = [exe, "-m", "-r", "-q", "-e", "create", "-e", "moved_to", "-e", "close_write",
+    cmd = [exe, "-m", "-r", "-e", "create", "-e", "moved_to", "-e", "close_write",
            "--exclude", EXCLUDE, "--format", "%e|%w%f", *paths]
     try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              encoding="utf-8", errors="surrogateescape")
     except OSError as e:
         out.emit("WARN", f"could not start inotifywait for dropped-file watching: {e}")
+        ctx.signal_ready()
         return
     holder["p"] = p
+
+    def _stderr() -> None:   # "Watches established." (or a failure) means the set-up walk is over
+        try:
+            for err in p.stderr:
+                if "Watches established" in err or "Failed" in err or "Couldn" in err:
+                    ctx.signal_ready()
+        except (OSError, ValueError):
+            pass
+        ctx.signal_ready()
+    threading.Thread(target=_stderr, daemon=True).start()
     seen: set = set()
     for line in p.stdout:
         if stop.is_set():
@@ -456,7 +478,7 @@ def procs_thread(out: Out, stop: threading.Event, root: int, rx, level: str, int
                 comm = ""
             if judge_proc(rx, argv0, cmd, comm):
                 out.finding("procs", level, "proc", f"Suspicious process caught by the fast check "
-                            f"(it may be gone before the regular poll sees it): pid={pid} cmd={cmd}")
+                            f"(it may be gone before the regular poll sees it): pid={pid} ppid={table.ppid.get(pid, 0)} cmd={cmd}")
         gone = set(sigs) - set(live)
         for pid in gone:
             del sigs[pid]
@@ -605,9 +627,11 @@ def main(argv=None) -> int:
     ap.add_argument("--proc-re", default="", help="the program-name rule of monitor.sh (SUSPICIOUS_PROCS)")
     ap.add_argument("--proc-interval", type=float, default=0.3)
     ap.add_argument("--score-file", default="")
+    ap.add_argument("--ready-file", default="", help="created once the dropped-file watch is established")
     a = ap.parse_args(argv)
     checks = {c.strip() for c in a.checks.split(",") if c.strip()}
     ctx, out, stop = Ctx(a.prefix, a.game or None), Out(scorer=Scorer(a.score_file or None)), threading.Event()
+    ctx.ready_file = a.ready_file
     holder: dict = {}
     rx = None
     if "procs" in checks:
@@ -626,6 +650,8 @@ def main(argv=None) -> int:
                                                     max(0.1, a.proc_interval)), daemon=True).start()
     if "drops" in checks:
         threading.Thread(target=drops_thread, args=(ctx, out, stop, holder), daemon=True).start()
+    else:
+        ctx.signal_ready()
     reg = RegWatch(a.prefix, a.fresh) if "registry" in checks else None
     if reg is not None and a.fresh:
         out.emit("INFO", "livewatch: fresh prefix, so only the Run/IFEO/AppInit-type registry keys are compared")

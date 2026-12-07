@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared setup for the test scripts. Source it, don't run it.
 #
 # wq_copy_src <project-dir> <dest-dir>

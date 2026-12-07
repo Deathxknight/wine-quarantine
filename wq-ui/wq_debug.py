@@ -202,6 +202,20 @@ def collect(qroot: Path, game: str | None) -> dict:
     add(OK if clam_ok else WARN, "ClamAV scan (optional)", chk.replace("\n", "; ") or "no output",
         "" if clam_ok else "Install clamav and run: sudo freshclam")
 
+    ya, yc = shutil.which("yara"), shutil.which("yarac")
+    add(OK if ya and yc else WARN, "yara (optional)", f"{ya}, {yc}" if ya and yc else "not found",
+        "" if ya and yc else "Install the 'yara' package (the YARA scan is skipped without it); install.sh does it.")
+    cp = os.environ.get("PRESCAN_CAPA_BIN") or shutil.which("capa")
+    add(OK if cp else WARN, "capa (optional)", cp or "not found",
+        "" if cp else "pipx install flare-capa (Arch: pacman -S capa); install.sh offers it.")
+    try:
+        import importlib.util as _iu
+        web = _iu.find_spec("PySide6.QtWebEngineWidgets") is not None
+    except (ImportError, ValueError):
+        web = False
+    add(OK if web else WARN, "Qt WebEngine (optional)", "found" if web else "not found",
+        "" if web else "Needed for the Report tab inside the window (else it opens in your browser). install.sh installs it.")
+
     term = R.get("TERMINAL", "")
     add(OK if term else WARN, "terminal for alert window", term or "none detected",
         "" if term else "Set ALERT_TERMINAL in config.local.sh.")

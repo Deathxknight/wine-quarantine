@@ -48,10 +48,10 @@ RUNTIME_COUNT=0
 [ -n "$RUNTIME_INFO" ] && RUNTIME_COUNT=$(printf '%s\n' "$RUNTIME_INFO" | sed -n 's/.*\] \([0-9][0-9]*\) known-runtime component.*/\1/p' | awk '{n += $1} END {print n + 0}')
 
 # One finding is one alert. These ALERT lines only describe another alert (the kill switch firing
-# because of one, ClamAV's totals line after its per-file lines), so they are listed but not counted.
+# because of one, ClamAV's and YARA's totals lines after their per-file lines), so they are listed but not counted.
 ALERT_COUNT=0
 if [ -n "$ALERTS" ]; then
-  ALERT_COUNT=$(printf '%s\n' "$ALERTS" | grep -Evc 'Kill switch triggered|ClamAV flagged [0-9]+ of|ClamAV: \.\.\. and [0-9]+ more|No terminal emulator found' || true)
+  ALERT_COUNT=$(printf '%s\n' "$ALERTS" | grep -Evc 'Kill switch triggered|ClamAV flagged [0-9]+ of|ClamAV: \.\.\. and [0-9]+ more|YARA: [0-9]+ file\(s\) scanned: |No terminal emulator found' || true)
   [ "$ALERT_COUNT" -gt 0 ] || ALERT_COUNT=1
 fi
 

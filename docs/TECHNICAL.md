@@ -221,7 +221,7 @@ swapon swapoff acct quotactl open_by_handle_at perf_event_open userfaultfd io_ur
 io_uring_enter io_uring_register bpf syslog sysfs iopl ioperm adjtimex clock_adjtime fanotify_init kcmp
 ```
 
-`mount`, `umount2`, `ptrace` and `process_vm_*` are left to the per-game profile on purpose: Proton's container needs `mount`, and some Wine programs read other processes' memory. The UI's default profile adds `ptrace,process_vm_readv,process_vm_writev` through `FJ_SECCOMP_EXTRA`.
+`mount`, `umount2`, `ptrace` and `process_vm_*` are left to the per-game profile on purpose: Proton's container needs `mount`, and some Wine programs read other processes' memory. The Strict preset in the UI puts `ptrace,process_vm_readv,process_vm_writev` into `FJ_SECCOMP_EXTRA` (Limits and extra options) for that game; Balanced, Compatibility and Trusted for a Windows game take them out again.
 
 ### Profile keys
 
@@ -230,9 +230,9 @@ io_uring_enter io_uring_register bpf syslog sysfs iopl ioperm adjtimex clock_adj
 | Group | Keys | Notes |
 |---|---|---|
 | Isolation | `FJ_PRIVATE_HOME`, `FJ_PRIVATE_TMP`, `FJ_NONEWPRIVS`, `FJ_CAPS_DROP`, `FJ_NODBUS`, `FJ_SECCOMP`, `FJ_NOROOT`, `FJ_NOGROUPS`, `FJ_MACHINE_ID` | `FJ_MACHINE_ID` gives a random `/etc/machine-id`. |
-| Devices | `FJ_PRIVATE_DEV`, `FJ_NOINPUT`, `FJ_NOSOUND`, `FJ_NOVIDEO`, `FJ_NOU2F`, `FJ_NOTV`, `FJ_NODVD`, `FJ_DEV_BLOCK` (repeatable) | `FJ_DEV_BLOCK` hides one `/dev` node. |
+| Devices | `FJ_PRIVATE_DEV`, `FJ_NOINPUT`, `FJ_NOSOUND`, `FJ_NOVIDEO`, `FJ_NOU2F`, `FJ_NOTV`, `FJ_NODVD`, `FJ_NO_GPU`, `FJ_DEV_BLOCK` (repeatable) | `FJ_DEV_BLOCK` hides one `/dev` node. `FJ_NO_GPU` adds `--no3d` plus software rendering (Mesa llvmpipe, WineD3D instead of DXVK); it removes the GPU driver from the game's reach at the cost of 3D speed. It does not change group dropping: with an NVIDIA driver firejail ignores `--nogroups` either way but still drops groups such as docker and wheel; the verifier reports the leftover device groups (lp, input) as degraded. |
 | Sockets and namespaces | `FJ_BLOCK_SOCKETS`, `FJ_RESTRICT_NS`, `FJ_IPC_NS`, `FJ_PROTOCOL` | `FJ_PROTOCOL` limits sockets to unix, inet, inet6 and netlink. `FJ_IPC_NS` gives a private SysV IPC namespace (switch it off if a game draws nothing under the private X server, since MIT-SHM crosses the namespace). `FJ_RESTRICT_NS` defaults on for native games and off for Wine/Proton. |
-| Filesystem | `FJ_BLOCK_MEDIA`, `FJ_HIDE_SIBLINGS`, `FJ_GAME_RO`, `FJ_WL_RW`, `FJ_WL_RO` (repeatable) | `FJ_BLOCK_MEDIA` hides `/media`, `/run/media` and `/mnt` (a path holding the game, umu data or a whitelist entry is left visible and a note is printed). `FJ_HIDE_SIBLINGS` hides other entries next to the game folder. |
+| Filesystem | `FJ_BLOCK_MEDIA`, `FJ_HIDE_SIBLINGS`, `FJ_GAME_RO`, `FJ_UMU_RO`, `FJ_WL_RW`, `FJ_WL_RO` (repeatable) | `FJ_BLOCK_MEDIA` hides `/media`, `/run/media` and `/mnt` (a path holding the game, umu data or a whitelist entry is left visible and a note is printed). `FJ_HIDE_SIBLINGS` hides other entries next to the game folder. `FJ_UMU_RO` mounts the shared umu data folder read-only for the game run only (the prefix bootstrap still writes to it), and the verifier checks from inside that it really is read-only. |
 | Memory | `FJ_MEMFD`, `FJ_MDWX` | `FJ_MEMFD` blocks `memfd_create` (no fileless payloads) and needs `FJ_SECCOMP`. `FJ_MDWX` is `--memory-deny-write-execute`. Wine/Proton, DXVK and every JIT need both off, so they are for native games. |
 | Network | `FJ_NET`, `FJ_NET_IFACE`, `FJ_NET_DNS`, `FJ_NET_LOG`, `FJ_NET_ALLOW` (repeatable), `FJ_NET_LEARN`, `FJ_NET_OPEN` | See below. |
 | Display | `FJ_XEPHYR`, `FJ_XEPHYR_SIZE` | A private X server instead of your display. firejail 0.9.82 removed `--x11=xephyr`; the profile uses plain `--x11` on newer versions. |
@@ -303,6 +303,8 @@ The table is `POINTS` in `wq-prescan.py`; treat the source as authoritative. Not
 
 What the checks look for: packed code (UPX, protectors, high entropy), injection and download imports (`WriteProcessMemory`, `CreateRemoteThread`, `URLDownloadToFile`, …), disguised programs (double extensions, scripts posing as data), shell lines such as `curl … | sh`, base64-to-shell, `/dev/tcp` reverse shells and `nc -e`, persistence lines (`crontab`, `authorized_keys`, autostart), fork bombs, decode-and-exec chains, malware-ish file names, odd PE layouts (writable+executable sections, unpack stubs, almost no imports, an embedded second PE), and strings that point at stealers, C2 services, ransomware notes, LOLBins, RAT wording and anti-analysis (`wq_indicators.py`, ASCII and UTF-16).
 
+**Speed notes.** The static checks in `wq-prescan.py` read each file once for the string markers (`wq_indicators.scan_many`). That scan is plain CPU work in Python, so it runs in a few child processes (`PRESCAN_STRINGS_WORKERS`, default half the cores, at most 6) and falls back to the in-process loop for small games or if a child fails; results and the read budget are the same either way. capa keeps its compiled rules in `$XDG_CACHE_HOME`, which is a fresh `/tmp` inside the helper jail on every launch, so the first capa run goes alone (it builds that cache) and the other workers then start from it instead of each compiling the ruleset.
+
 **External analysers (optional).** `capa` (rules from `third_party/capa-rules`) and Detect It Easy (`diec`) run through the helper jail when installed. Settings: `PRESCAN_CAPA` (`auto`/`0`), `PRESCAN_CAPA_BIN`, `PRESCAN_CAPA_RULES`, `PRESCAN_CAPA_SIGS`, `PRESCAN_CAPA_ARGS`, `PRESCAN_CAPA_MAX_MB` (30), `PRESCAN_DIE`, `PRESCAN_DIE_BIN`, `PRESCAN_EXTERNAL_TIMEOUT` (120 s), `PRESCAN_EXTERNAL_MAX` (10 files), `PRESCAN_EXTERNAL_BUDGET` (180 s), `PRESCAN_EXTERNAL_WORKERS` (`auto`: half the CPU cores, at most 4, one per ~1.5 GB free RAM; capa is single-threaded, so this is what makes it use more than one core; with more than one worker the budget counts wall-clock seconds, not the sum over workers; per game `CAPA_WORKERS`). Per game: `CAPA_SCAN=0|1`. Per game, `CAPA_TIMEOUT` (seconds per file) and `CAPA_MAX_MB` override the capa limits; a higher `CAPA_TIMEOUT` raises `PRESCAN_EXTERNAL_BUDGET` (to at least twice it), `PRESCAN_TIME_CAP` (budget + 60 s) and `PRESCAN_HARD_TIMEOUT` (cap + 60 s) so the longer run is not cut off by them. capa and diec run after the static walk, start exe first, then other `.exe` files, then the rest (smaller first), so a game with many DLLs no longer uses up `PRESCAN_EXTERNAL_MAX` before reaching its own exe; programs not reached are counted in the log line. Their time is not part of `PRESCAN_TIME_CAP` (60 s, the walk only); the hard stop `PRESCAN_HARD_TIMEOUT` covers both. Only the newest `logs/yara-*.log` is read back by the static checks. Libraries that are huge and benign (`libcef`, `libssl`, `libvulkan`, …) are skipped for ELF checks; extend with `PRESCAN_ELF_SKIP` (a regex).
 
 ### YARA
@@ -371,6 +373,26 @@ What it does **not** see: code injected into a process by `WriteProcessMemory`/`
 A first-run unpack can write thousands of files; the monitor logs the first few and counts the rest.
 
 ---
+
+### Decoy files (bait)
+
+`lib-bait.sh` plants fake versions of what stealers go for, then the monitor watches them. No legitimate game opens any of them, so any touch is an ALERT (and the normal kill switch applies).
+
+* **Where.** Windows games: `prefix/drive_c/users/<user>/...` (Chrome, Edge, Brave, Firefox, MetaMask, Exodus, Electrum, Discord, Telegram, Steam, Minecraft, Epic, `.ssh`, `.aws`, PowerShell history, `Desktop/passwords.txt`, a `.kdbx`, a `.env`). Native games: the same idea with Linux paths, in the private `home/`. A native game whose home is not hidden never gets decoys, and nothing is ever written to your real `$HOME`. The `_sandbox-test` and `_sandbox-shell` folders are skipped (the probe would report a decoy `~/.ssh` as a leaked home).
+* **What.** Random per game, worthless. SQLite files are real databases with the tables stealers query, SSH keys are real unused keys when `ssh-keygen` exists, wallet files carry the right magic bytes. Decoys get old timestamps. What was planted is listed in `<game>/.wq-bait` (outside `game/`, `prefix/` and `home/`, so the program cannot edit it).
+* **When.** `wq_bait_plant` runs before the pre-run snapshots (so X-Ray, the home diff and the ClamAV baseline count the decoys as part of the folder). It is idempotent and puts back a decoy that was deleted or edited. `wq_bait_arm` runs last, right before the sandbox starts, and resets each decoy's access time to its mtime.
+* **Live watch.** `monitor.sh` starts one `inotifywait` on every decoy file (open, read, modify, attrib, delete, move) and one on the decoy folders. A file event is an `ALERT` (`Bait file opened: ...`), listing a decoy folder is a `WARN`. inotify cannot name the process, so the message lists the programs that were running in the sandbox at that moment.
+* **Sweep.** After the run, before the final flush, any decoy the live watch did not report is checked by access time (needs a filesystem that keeps atime; `noatime` is detected and logged) and content hash. This closes the short gap before the watch exists and covers a missed event. These ALERTs do not use the kill switch, the game has already ended.
+* **Report.** Lines starting `Bait ` form the "Decoy files touched" group in the run report. Any ALERT makes the verdict `REVIEW NEEDED`.
+
+| Key (`game.conf` or default profile) | Default | Meaning |
+|---|---|---|
+| `BAIT` | `1` | Plant and watch decoys. `0` turns it off (planted files stay, unwatched). |
+| `BAIT_KILL` | `1` | A bait ALERT stops the sandbox. `0` logs it and lets the program keep running, to see what else it does. |
+| `BAIT_SKIP` | empty | Comma list of groups to leave out: `browser,wallet,chat,games,dev,keyring,docs`. |
+| `BAIT_WARN` | empty | Comma list of the same groups that only WARN when read or changed instead of stopping the sandbox (Protection tab: "Decoy groups that only warn"). Deleting a decoy is always an ALERT. |
+
+Things that will trigger it on purpose: reading a decoy yourself while a game runs (the Entropy tab, or `cat` on the host; the Shell and Test sandbox folders have no decoys), anything else on the host that opens them in that time (a file indexer, an on-access virus scanner, a backup tool), or a game that really opens the Steam config in the prefix (`BAIT_WARN=games`, or `BAIT_SKIP=games`). Decoys are new files, so the very first run on an existing prefix shows them as new in X-Ray once.
 
 ## After the run
 
@@ -487,6 +509,8 @@ Put overrides in `config.local.sh` (git-ignored, sourced by `config.sh`) or expo
 | `WQ_PRESCAN_ALLOW=1` | Log everything, never refuse. |
 | `WQ_RUN_EXE=<file>` | Run one other file from `game/` for this launch only (the app's *Run setup file*). |
 | `WQ_XRAY_BASELINE=0` | Don't take X-Ray baselines automatically. |
+| `WQ_LUTRIS_SYNC=0` | Removing a game doesn't take it out of Lutris. |
+| `WQ_LUTRIS_SEARCH=0` | The Add to Lutris window doesn't search lutris.net for stubs (nothing is sent). |
 | `WQ_MONITOR_TERMINAL=1`, `WQ_MONITOR_HOLD=1` | Show the monitor in a terminal; keep it open. |
 | `WQ_XALIA=1`, `WQ_PROTONFIXES=1` | Re-enable Proton's gamepad-UI helper and ProtonFixes downloads (disabled in the sandbox because there is no display for one and no network for the other). |
 | `WQ_ALLOW_UNVERIFIED_DOWNLOAD=1` | Let `install.sh` install a GE-Proton release that publishes no checksum. |
@@ -604,3 +628,15 @@ The app's **Debug** button runs the dependency checks and builds a redacted repo
 * **A clean verdict is not a certificate.** It means nothing this tool looks for was seen during that run.
 
 If you find a way out of the sandbox, a verifier check that should exist, or a profile option that weakens more than its label says, that is exactly the kind of bug report this project wants.
+
+### Lutris
+
+The **Add to Lutris…** button (toolbar, Add menu, right-click menu; one game selected) opens a window with the game's **name** and its
+**stub**: the game's slug on lutris.net (the last part of `lutris.net/games/<stub>`), which Lutris uses to download its cover art. Both
+are remembered per game in `<game>/lutris.conf`. Typing the name searches `https://lutris.net/api/games?search=<name>` (Python's own HTTPS client in a worker thread, so system certificates and proxy settings apply; `python3 wq-ui/wq_lutris.py search <words>` runs the same search in a terminal and prints the reason when it fails) (the game name is sent to lutris.net; `WQ_LUTRIS_SEARCH=0` disables it) and fills the Stub list with the matches (name, year, platforms, slug); picking one sets the stub, and a stub you typed is never overwritten. Offline, the stub is just typed. They are remembered per game in `<game>/lutris.conf`, so the window offers them again next time. The game is added as a plain Linux game whose
+executable is the game's `launch-quarantine.sh`, so the sandbox, scans and monitor run as usual. It writes one row to
+`~/.local/share/lutris/pga.db` (marked `installer_slug = wine-quarantine`; `pga.db` is copied to `pga.db.wq-bak` first) and one
+`~/.config/lutris/games/wq-*.yml`. Rows it didn't create are never touched. Lutris reads its library at start-up, so restart it to see the
+game. Remove game also takes the game out of Lutris (`WQ_LUTRIS_SYNC=0` stops that). The same thing from a terminal:
+`python3 wq-ui/wq_lutris.py add <gamedir> --name "Hollow Knight" --stub hollow-knight`. The Flatpak build of Lutris can't start a host
+launcher and isn't looked for; `WQ_LUTRIS_DATA` / `WQ_LUTRIS_CONFIG` override the paths.

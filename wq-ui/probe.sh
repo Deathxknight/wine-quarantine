@@ -131,7 +131,7 @@ check_drive_root() {
         rel="${PWD#"$cur"/}"; nxt="${rel%%/*}"
         while IFS= read -r e; do
           [ "$e" = "$nxt" ] && continue
-          case "$e" in verify-sandbox.sh|verify-sandbox.sha256|_umu-run-wrapper) continue ;; esac
+          case "$e" in verify-sandbox.sh|verify-sandbox.sha256|_umu-run-wrapper|_join-inside.sh) continue ;; esac
           extras="$extras $cur/$e"
         done < <(ls -A "$cur" 2>/dev/null)
         cur="$cur/$nxt"
@@ -151,7 +151,7 @@ done
 for f in /etc/shadow /etc/sudoers /root /etc/ssl/private; do
   if [ -r "$f" ] && { [ -f "$f" ] || [ -n "$(ls -A "$f" 2>/dev/null)" ]; }; then leak "$f readable"; else ok "$f not readable"; fi
 done
-others="$(ls /home 2>/dev/null | grep -vx "$(id -un)" | head -n 5 | tr '\n' ' ')"
+      cfg_extra="$(ls -A "$HOME/.config" 2>/dev/null | grep -vx 'pulse' || true)"
 [ -n "$others" ] && info "/home lists other entries: $others" || ok "/home shows nothing but yourself"
 for d in /usr /etc /boot /bin; do
   if touch "$d/.wq-probe" 2>/dev/null; then rm -f "$d/.wq-probe"; leak "$d is writable"; else ok "$d not writable"; fi

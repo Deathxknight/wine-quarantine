@@ -62,6 +62,9 @@ LADDER: tuple[Step, ...] = (
     Step("FJ_SECCOMP_EXTRA", "Extra seccomp syscalls",
          "Newer Wine reads other processes' memory (process_vm_readv) and some tools use ptrace.",
          MEDIUM, kind=CLEAR, hints=(r"process_vm", r"ptrace", r"Bad system call|SIGSYS")),
+    Step("FJ_UMU_RO", "Read-only umu data",
+         "umu-run or the Steam runtime writes lock files or caches into its own data folder when a game starts.",
+         LOW, hints=(r"umu.*[Rr]ead-only file ?system", r"_umu-data.*(?:EROFS|[Pp]ermission denied)", r"steamrt.*[Rr]ead-only")),
     Step("FJ_GAME_RO", "Read-only game folder",
          "Games that write saves, shader caches or logs next to the exe fail on a read-only folder.",
          MEDIUM, hints=(r"[Rr]ead-only file ?system", r"EROFS", r"[Cc]annot (?:create|write|open).*for writing")),
@@ -114,7 +117,7 @@ LADDER: tuple[Step, ...] = (
 LADDER_BY_KEY = {s.key: s for s in LADDER}
 
 # never offered, whatever the log says
-NEVER = frozenset({"PRESCAN", "CLAM_SCAN", "YARA_SCAN", "CAPA_SCAN", "MONITOR_KILL", "MONITOR_SYS32_SCORE",
+NEVER = frozenset({"PRESCAN", "PRESCAN_ALLOW", "CLAM_SCAN", "YARA_SCAN", "CAPA_SCAN", "MONITOR_KILL", "MONITOR_SYS32_SCORE",
                    "FJ_NET", "FJ_NET_OPEN", "FJ_NET_LEARN", "FJ_NET_LOG", "FJ_NET_DNS",
                    "FJ_SECCOMP", "FJ_BLOCK_MEDIA"})
 

@@ -48,6 +48,9 @@ rm -rf "$KILL_FLAG"
 
 # Proton/umu file list, built by _launch-core.sh before the game starts (see lib-runtime.sh)
 source "$SCRIPT_DIR/lib-runtime.sh"
+# decoy ("bait") credential files: lib-bait.sh plants them before the run, the monitor watches them (see its header)
+BAIT_LIB=0
+if source "$SCRIPT_DIR/lib-bait.sh" 2>/dev/null; then BAIT_LIB=1; else echo "monitor.sh: lib-bait.sh not loaded, bait files are not watched" >&2; fi
 RUNTIME_LIST="$GAMEDIR/logs/.runtime-allowlist"
 # points this run adds to the game's score; the next pre-launch scan reads it (wq-prescan.sh).
 # Starting a run replaces it, so once you have reviewed a run and let the next one go, it no longer counts.
@@ -69,6 +72,14 @@ if declare -F _wq_get >/dev/null 2>&1; then
   [ "$(_wq_get "$GAMEDIR" MONITOR_KILL 1)" = 0 ] && KILL_ON_ALERT=0
 else
   [ "$(read_game_conf "$GAMEDIR" MONITOR_KILL 2>/dev/null || true)" = 0 ] && KILL_ON_ALERT=0
+fi
+
+# WQ_WINE_CMD=1 (wq-ui's CMD button): you are typing into this sandbox yourself, so a process you start by hand
+# must not end the session. Alerts are still logged. Set by the launcher's environment, never by the game.
+WINE_CMD_SESSION=0
+if [ "${WQ_WINE_CMD:-0}" = 1 ]; then
+  WINE_CMD_SESSION=1
+  KILL_ON_ALERT=0
 fi
 
 # events are queued in a file and flushed every LOG_FLUSH_INTERVAL seconds
@@ -200,7 +211,30 @@ fi
 # is the shortest life a child can have and still be inspected. Native default is 1s; NATIVE_POLL_INTERVAL overrides it.
 [ "$MODE" = native ] && POLL_INTERVAL="${NATIVE_POLL_INTERVAL:-1}"
 log INFO "Monitor started for $GAMEDIR (firejail pid $FIREJAIL_PID, mode: $MODE, process poll every ${POLL_INTERVAL:-5}s)"
-[ "$KILL_ON_ALERT" = 1 ] || log WARN "Kill switch is OFF for this game (MONITOR_KILL=0): alerts are logged, the sandbox keeps running"
+if [ "$WINE_CMD_SESSION" = 1 ]; then
+  log WARN "Kill switch is OFF for this CMD session: alerts are logged, the sandbox keeps running"
+else
+  [ "$KILL_ON_ALERT" = 1 ] || log WARN "Kill switch is OFF for this game (MONITOR_KILL=0): alerts are logged, the sandbox keeps running"
+fi
+# native: the recursive watch of the private home (below) opens every folder in it, decoy folders included, so the
+# decoy-folder watch starts after it is set up (wq_bait_start_dirs); the decoy-file watch starts now
+[ "$MODE" = native ] && BAIT_DEFER_DIRS=1
+# wine: the runtime's own prefix walk at startup lists every decoy folder (see lib-bait.sh). The folder watch starts at
+# once (it used to wait 15 s, which left a blind spot); listings in the first BAIT_DIRS_QUIET seconds, and listings
+# when only runtime helpers were running, are logged as INFO instead of WARN. The runtime's own helper names are left
+# out of the "running at that moment" lead.
+if [ "$MODE" = wine ]; then
+  BAIT_DIRS_GRACE="${BAIT_DIRS_GRACE:-0}"
+  BAIT_DIRS_QUIET="${BAIT_DIRS_QUIET:-6}"
+  # wq-livewatch's recursive inotifywait opens every folder of AppData while it sets its watches up, and each decoy
+  # folder showed up as "listed" (a walk that took ~12 s). The folder watch therefore starts as soon as livewatch says its
+  # watches are established (or after BAIT_DIRS_MAXWAIT s, or at once when livewatch is off), see below and the main loop.
+  BAIT_DEFER_DIRS=1; BAIT_DIRS_PENDING=1; BAIT_DIRS_T0=$SECONDS
+  BAIT_DIRS_MAXWAIT="${BAIT_DIRS_MAXWAIT:-10}"
+  LW_READY="$GAMEDIR/logs/.livewatch-ready"; mkdir -p "$GAMEDIR/logs"; rm -f -- "$LW_READY"
+  BAIT_RUNTIME_EXTRA='python3|xephyr|wine|lsass\.exe|localedef|gzip|ldconfig|locale-gen|bash|sh|env|sleep|awk|cat|ls|xrandr|verify-sandbox.*'
+fi
+[ "$BAIT_LIB" = 1 ] && wq_bait_start
 # Wine needs a moment to set up. A native game does not, so watching starts at once for those.
 if [ "$MODE" = wine ]; then sleep 2; fi
 
@@ -246,6 +280,8 @@ if [ "$MODE" = native ]; then
     [ -f "$NHOME/$f" ] && RC_BASE[$f]="$(sha256sum "$NHOME/$f" 2>/dev/null | cut -d' ' -f1)"
   done
 
+  NATIVE_READY="$GAMEDIR/logs/.inotify-ready"   # the home watchers' own messages ("Watches established."), see below
+  rm -f -- "$NATIVE_READY".*
   R_PATHS=(); NR_PATHS=()
   [ -d "$GAMEBIN" ] && R_PATHS+=("$GAMEBIN")
   case "${WQ_MONITOR_PRIVATE:-1}" in
@@ -273,20 +309,35 @@ if [ "$MODE" = native ]; then
   NATIVE_EVENTS=(-e create -e moved_to -e close_write -e attrib)
   if [ "${#R_PATHS[@]}" -gt 0 ]; then
     (
-      inotifywait -m -r "${NATIVE_EVENTS[@]}" --exclude "$NATIVE_EXCLUDE" --format '%e|%w%f' "${R_PATHS[@]}" 2>/dev/null |
+      inotifywait -m -r "${NATIVE_EVENTS[@]}" --exclude "$NATIVE_EXCLUDE" --format '%e|%w%f' "${R_PATHS[@]}" 2>"$NATIVE_READY.r" |
       while IFS='|' read -r event file; do native_fs_event "$event" "$file"; done
     ) &
     NATIVE_PIDS+=($!)
   fi
   if [ "${#NR_PATHS[@]}" -gt 0 ]; then
     (
-      inotifywait -m "${NATIVE_EVENTS[@]}" --format '%e|%w%f' "${NR_PATHS[@]}" 2>/dev/null |
+      inotifywait -m "${NATIVE_EVENTS[@]}" --format '%e|%w%f' "${NR_PATHS[@]}" 2>"$NATIVE_READY.nr" |
       while IFS='|' read -r event file; do native_fs_event "$event" "$file"; done
     ) &
     NATIVE_PIDS+=($!)
   fi
   [ "${#NATIVE_PIDS[@]}" -eq 0 ] && log WARN "nothing to watch - filesystem monitoring disabled"
+
+  # inotifywait -r opens every folder of the home while it sets its watches up (a few ms to a few seconds). Wait for
+  # "Watches established." so that is over before the decoy-folder watch starts, or each decoy folder is reported as
+  # "listed" at the very start of every run. Not a real inotifywait (no "Setting up watches" within 1 s): do not wait.
+  for _w in $(seq 1 150); do
+    _ready=1
+    for _f in "$NATIVE_READY.r" "$NATIVE_READY.nr"; do
+      [ -e "$_f" ] || continue
+      grep -qE 'Watches established|Failed|Couldn' "$_f" 2>/dev/null && continue   # established, or it gave up (watch limit: the loop below reports it)
+      if grep -q 'Setting up watches' "$_f" 2>/dev/null || [ "$_w" -le 10 ]; then _ready=0; fi
+    done
+    [ "$_ready" = 1 ] && break
+    sleep 0.1
+  done
 fi
+[ "$BAIT_LIB" = 1 ] && [ "$MODE" != wine ] && wq_bait_start_dirs   # wine: started once livewatch is ready (main loop)
 
 # ---- native mode: the game's own /tmp, /var/tmp and /dev/shm ---------------------------------------------------
 # With --private-tmp the game's /tmp is a tmpfs inside the jail's mount namespace: the host's /tmp (and any watch on
@@ -370,7 +421,8 @@ if [ "$MODE" = wine ] && [ "${#WATCH_PATHS[@]}" -gt 0 ]; then
     while IFS='|' read -r event file; do   # event first: a file name can contain '|', an event name cannot
       base="$(basename "$file")"
 
-      if echo "$file" | grep -qi 'Startup'; then
+      # the real Startup folders only (the ones watched above), not any game folder that is called Startup
+      if echo "$file" | grep -qiE '/(Start Menu/Programs/Startup|users/[^/]+/Startup)/[^/]*$'; then
         if echo "$base" | grep -qiE "$EXEC_EXT"; then
           log ALERT "Executable dropped into Startup: $file ($event)"
         else
@@ -453,6 +505,7 @@ if [ "$MODE" = wine ] && [ "$(lw_get LIVEWATCH "${LIVEWATCH:-1}")" = 1 ]; then
     case "$LW_PROCS" in warn|alert) ;; off) LW_CHECKS="${LW_CHECKS//procs/}" ;; *) LW_PROCS=warn ;; esac
     LW_ARGS=(--prefix "$PREFIX" --game "$GAMEBIN" --root-pid "$FIREJAIL_PID" --interval "${LIVEWATCH_INTERVAL:-3}"
              --checks "$LW_CHECKS" --proc-level "$LW_PROCS" --proc-re "$SUSPICIOUS_PROCS")   # the same name rule as below
+    LW_ARGS+=(--ready-file "$LW_READY")
     [ "$PREFIX_FRESH" -eq 1 ] && LW_ARGS+=(--fresh)
     [ "$(lw_get LIVEWATCH_SCORE "${LIVEWATCH_SCORE:-1}")" = 1 ] && LW_ARGS+=(--score-file "$RUN_SCORE")
     (
@@ -468,7 +521,10 @@ if [ "$MODE" = wine ] && [ "$(lw_get LIVEWATCH "${LIVEWATCH:-1}")" = 1 ]; then
     LIVEWATCH_PID=$!
   else
     log WARN "Runtime checks (wq-livewatch) are OFF: python3 or wq-livewatch.py not found"
+    : > "$LW_READY"
   fi
+else
+  [ "$MODE" != wine ] || : > "${LW_READY:-/dev/null}"   # no livewatch, no set-up walk to wait for
 fi
 
 # process-tree watcher
@@ -645,7 +701,19 @@ name_is() {
 INJECTION_PARENTS='services\.exe|winlogon\.exe|lsass\.exe|csrss\.exe|smss\.exe'
 
 WATCHER_WARNED=0
+BAIT_WARNED=0
 while kill -0 "$FIREJAIL_PID" 2>/dev/null; do
+  # wine: the decoy-folder watch starts when livewatch's own folder walk is over (see above)
+  if [ "${BAIT_DIRS_PENDING:-0}" = 1 ]; then
+    if [ -e "$LW_READY" ] || [ $((SECONDS - BAIT_DIRS_T0)) -ge "${BAIT_DIRS_MAXWAIT:-10}" ]; then
+      BAIT_DIRS_PENDING=0
+      [ "$BAIT_LIB" != 1 ] || wq_bait_start_dirs
+    fi
+  fi
+  if [ "$BAIT_LIB" = 1 ] && [ "$BAIT_WARNED" -eq 0 ] && ! wq_bait_alive; then
+    BAIT_WARNED=1
+    log WARN "The bait-file watcher stopped while the game was still running (inotify watch limit reached or a watched file was removed?). The bait files are only checked after the run now."
+  fi
   # inotifywait's own errors are discarded (2>/dev/null), so a watcher that died (inotify watch limit,
   # a watched folder removed) would otherwise mean no filesystem monitoring and no sign of it
   if [ "$WATCHER_WARNED" -eq 0 ]; then
@@ -716,7 +784,7 @@ while kill -0 "$FIREJAIL_PID" 2>/dev/null; do
     argv0="${argv0//[[:cntrl:]]/}"
     comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
 
-    if [ "$rejudge" -eq 1 ]; then log INFO "Process now runs a different program: pid=$pid cmd=$cmd"; else log INFO "New process: pid=$pid cmd=$cmd"; fi
+    if [ "$rejudge" -eq 1 ]; then log INFO "Process now runs a different program: pid=$pid ppid=${PPID_OF[$pid]:-0} cmd=$cmd"; else log INFO "New process: pid=$pid ppid=${PPID_OF[$pid]:-0} cmd=$cmd"; fi
 
     if [ "$MODE" = native ]; then
       link="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
@@ -754,8 +822,13 @@ while kill -0 "$FIREJAIL_PID" 2>/dev/null; do
     fi
 
     if name_is "$SUSPICIOUS_PROCS" "$exe_base" "$argv0" "$comm"; then
-      log ALERT "Suspicious process running: pid=$pid cmd=$cmd"
-      continue
+      if [ "$WINE_CMD_SESSION" = 1 ] && name_is '^cmd(\.exe)?$' "$exe_base" "$argv0" "$comm"; then
+        # the prompt the CMD button opened: not an alert. The checks below (injection parent, /c with a pipe) still apply.
+        log INFO "CMD session: cmd.exe is the prompt you opened: pid=$pid cmd=$cmd"
+      else
+        log ALERT "Suspicious process running: pid=$pid cmd=$cmd"
+        continue
+      fi
     fi
 
     parent="${PPID_OF[$pid]:-}"
@@ -808,6 +881,7 @@ while kill -0 "$FIREJAIL_PID" 2>/dev/null; do
 done
 
 # shutdown
+[ "$BAIT_LIB" = 1 ] && wq_bait_stop
 for np in "${NATIVE_PIDS[@]+"${NATIVE_PIDS[@]}"}"; do
   pkill -P "$np" 2>/dev/null
   kill "$np" 2>/dev/null
@@ -831,6 +905,8 @@ if [ -n "$LIVEWATCH_PID" ]; then
   pkill -P "$LIVEWATCH_PID" 2>/dev/null
   kill "$LIVEWATCH_PID" 2>/dev/null
 fi
+# bait files: whatever the live watch did not report (access time, content hash). Before the final flush, like the line below.
+[ "$BAIT_LIB" = 1 ] && wq_bait_sweep
 # logged before the final flush: afterwards nothing would write it to the alert log any more
 log INFO "Game process ended. Full log: $ALERTLOG"
 

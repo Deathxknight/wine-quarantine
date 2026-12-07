@@ -347,6 +347,23 @@ assert x.diff(bsnap, x.snapshot(cg), btops)[0] == {"game/dropped.dll": "new"}
 assert x.main(["--baseline", str(d / "nope")]) == 1 and x.main([]) == 2   # no game/ folder, bad usage
 print("cli baseline: ok")
 
+# --- decoy files planted after the baseline count as existing files (--merge-bait)
+rc_ = cg / "home" / ".config" / "rclone" / "rclone.conf"
+(cg / ".wq-bait").write_text("F\tcreds\thome/.config/rclone/rclone.conf\tabc\nF\tcreds\thome/../x\tabc\nF\tcreds\thome/gone\tabc\nD\tcreds\thome/.config/rclone\n")
+mcache = d / "merge-cache"
+x.take_baseline(cg, mcache)                                  # taken before the decoy exists
+rc_.parent.mkdir(parents=True); rc_.write_bytes(b"decoy")    # planted after the baseline
+mdest = x.baseline_path(mcache, cg.parent.resolve() / cg.name)
+b4, _, t4 = x.load_baseline_info(mdest)
+assert x.diff(b4, x.snapshot(cg), t4)[0] == {"home/.config/rclone/rclone.conf": "new"}    # without the merge: a dropped file
+assert x.merge_bait(cg, mcache) == 1                                                        # ../ and missing entries are ignored
+b5, _, t5 = x.load_baseline_info(mdest)
+assert x.diff(b5, x.snapshot(cg), t5) == ({}, []) and x.merge_bait(cg, mcache) == 0       # now existing; a second run adds nothing
+rc_.write_bytes(b"decoy changed")
+assert x.diff(b5, x.snapshot(cg), t5)[0]  == {"home/.config/rclone/rclone.conf": "mod"}  # a changed decoy still shows
+assert x.merge_bait(d / "nope", mcache) == 0                                                # no baseline / manifest: nothing
+print("decoys as existing: ok")
+
 
 # ---- what a changed file is: programs, packed programs, and files that must not hang the scan
 import random as _random

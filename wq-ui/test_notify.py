@@ -104,7 +104,8 @@ for _ in range(50):
         break
     time.sleep(0.05)
 got = out.read_text().splitlines()
-check(got[:2] == ["-a", "wine-quarantine"] and "critical" in got and got[-2:] == ["T itle", "Body $(x)"],
+check(got[:2] == ["-a", "wine-quarantine"] and "critical" not in got and got[got.index("-u") + 1] == "normal"
+      and got[-2:] == ["T itle", "Body $(x)"],
       f"notify-send received the expected arguments: {got}")
 os.environ["PATH"] = "/nonexistent"
 check(not N.Notifier().available and not N.Notifier().send("a", "b"), "no notify-send: quietly does nothing")

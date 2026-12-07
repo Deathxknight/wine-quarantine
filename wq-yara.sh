@@ -283,7 +283,7 @@ SKIP_RUNTIME=""; [ -f "$BASELINE" ] && SKIP_RUNTIME=1
 LIST="$LOGDIR/.yara-list.$$"
 NEWSTAMP="$GAMEDIR/.yara-stamp.new.$$"
 STAGED=""
-trap 'rm -f "$LIST" "$LIST.f" "$LIST".c[0-9][0-9][0-9] "$LIST.sums" "$LIST.empty" "$LIST.u" "$LIST.replay" "$LIST.map" "$CACHE.new.$$" "$NEWSTAMP"; [ -n "$STAGED" ] && rm -rf "$STAGED"; wq_progress_end "$LOGDIR"' EXIT
+trap 'rm -f "$LIST" "$LIST.f" "$LIST.bait" "$LIST".c[0-9][0-9][0-9] "$LIST.sums" "$LIST.empty" "$LIST.u" "$LIST.replay" "$LIST.map" "$CACHE.new.$$" "$NEWSTAMP"; [ -n "$STAGED" ] && rm -rf "$STAGED"; wq_progress_end "$LOGDIR"' EXIT
 touch "$NEWSTAMP"    # taken before the scan, so files written during it are caught next time
 
 : > "$LIST"
@@ -315,6 +315,21 @@ for t in "${TARGETS[@]}"; do
   NSKIP=$((NSKIP + $(find "$t" -xdev -type f -path $'*\n*' -printf 'x' 2>/dev/null | wc -c)))
 done
 [ "$NSKIP" -gt 0 ] && log WARN "YARA: $NSKIP file(s) with a newline in their path cannot be scanned and were skipped. That is not normal for a game."
+# decoy (bait) files hold fake keys and wallets on purpose, so rules fire on them: leave out the ones that are still
+# exactly what was planted. A decoy the program changed, and anything it dropped next to them, is still scanned.
+# YARA_SCAN_BAIT=1 scans them anyway.
+if [ "${YARA_SCAN_BAIT:-0}" != 1 ] && [ -s "$GAMEDIR/.wq-bait" ]; then
+  source "$QROOT/lib-bait.sh" 2>/dev/null || true
+  if declare -F wq_bait_intact_list >/dev/null 2>&1; then
+    wq_bait_intact_list "$GAMEDIR" > "$LIST.bait" 2>/dev/null || true
+    if [ -s "$LIST.bait" ]; then
+      NBAIT="$(grep -cFxf "$LIST.bait" "$LIST" 2>/dev/null || true)"
+      grep -Fxvf "$LIST.bait" "$LIST" > "$LIST.f" 2>/dev/null; mv -f "$LIST.f" "$LIST"
+      [ "${NBAIT:-0}" -le 0 ] || log INFO "YARA: ${NBAIT} intact decoy (bait) file(s) left out of the scan"
+    fi
+    rm -f "$LIST.bait"
+  fi
+fi
 if [ -n "$YARA_EXCLUDE_REGEX" ]; then
   grep -Ev -- "$YARA_EXCLUDE_REGEX" "$LIST" > "$LIST.f" 2>/dev/null; mv -f "$LIST.f" "$LIST"
 fi
@@ -407,7 +422,7 @@ if [ "${YARA_HASH_CACHE:-1}" = 1 ] && command -v sha256sum >/dev/null 2>&1 && co
       else { print p > listu; if (h != "") print h "\t" p > map } }
     END { print cached + 0 }' "$CACHE" "$LIST.sums" "$LIST" 2>/dev/null)"
   CACHED_N="${CACHED_N:-0}"; [[ "$CACHED_N" =~ ^[0-9]+$ ]] || CACHED_N=0
-  if [ "$CACHED_N" -gt 0 ] && [ -f "$LIST.u" -o "$CACHED_N" -eq "$NFILES" ]; then
+  if [ "$CACHED_N" -gt 0 ] && { [ -f "$LIST.u" ] || [ "$CACHED_N" -eq "$NFILES" ]; }; then
     [ -f "$LIST.u" ] && mv -f "$LIST.u" "$LIST" || : > "$LIST"
     NSCAN="$(wc -l < "$LIST")"
     log INFO "YARA: $CACHED_N of $NFILES file(s) were already scanned with these rules (same contents): their earlier matches are reused, $NSCAN to scan"

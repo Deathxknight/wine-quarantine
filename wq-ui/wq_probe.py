@@ -14,10 +14,14 @@ from pathlib import Path
 import wq_core as core
 
 PROBE_SRC = Path(__file__).with_name("probe.sh")
+SHELL_SRC = Path(__file__).with_name("shell.sh")
 TEST_DIR = "_sandbox-test"          # leading "_": scan_games and update-launchers ignore it
+SHELL_DIR = "_sandbox-shell"        # the "Shell" button's throwaway game; separate so it never wipes a test
 RESULTS_DIR = ".sandbox-tests"      # leading ".": same
 KEEP_RUNS = 5
 DEFAULTS_KEY = "(defaults)"
+TEST_XEPHYR_SIZE = "100x100"        # the test's private X server window: nothing is drawn in it, so keep it tiny
+                                    # (profile.sh only accepts 3 to 5 digits per side)
 
 # same text config.sh's wq_launcher_text prints for a native game (test_probe.py checks they match)
 LAUNCHER_TEXT = (
@@ -62,8 +66,8 @@ def effective_profile(g: core.Game | None, defaults: dict[str, list[str]]) -> di
     return out
 
 
-def conf_text(profile: dict[str, list[str]]) -> str:
-    lines = ["# written by wq-ui 'Test sandbox', recreated on every test", "EXE=probe.sh", "RUNNER=native"]
+def conf_text(profile: dict[str, list[str]], exe: str = "probe.sh") -> str:
+    lines = ["# written by wq-ui 'Test sandbox' / 'Shell', recreated on every use", f"EXE={exe}", "RUNNER=native"]
     for key, vals in profile.items():
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
             continue
@@ -73,11 +77,13 @@ def conf_text(profile: dict[str, list[str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def prepare(qroot: Path, profile: dict[str, list[str]]) -> Path:
-    """(Re)create <qroot>/_sandbox-test as a native game that runs probe.sh. Returns its path."""
-    if not PROBE_SRC.is_file():
-        raise FileNotFoundError(f"{PROBE_SRC} is missing")
-    d = qroot / TEST_DIR
+def prepare(qroot: Path, profile: dict[str, list[str]], *, src: Path | None = None,
+            test_dir: str = TEST_DIR) -> Path:
+    """(Re)create <qroot>/<test_dir> as a native game that runs `src` (default probe.sh). Returns its path."""
+    src = src or PROBE_SRC
+    if not src.is_file():
+        raise FileNotFoundError(f"{src} is missing")
+    d = qroot / test_dir
     if os.path.islink(d):
         raise OSError(f"{d} is a symlink, refusing to touch it")
     if d.exists():
@@ -86,10 +92,10 @@ def prepare(qroot: Path, profile: dict[str, list[str]]) -> Path:
         shutil.rmtree(d)
     (d / "game").mkdir(parents=True)
     (d / "logs").mkdir()
-    probe = d / "game" / "probe.sh"
-    shutil.copyfile(PROBE_SRC, probe)
+    probe = d / "game" / src.name
+    shutil.copyfile(src, probe)
     probe.chmod(0o755)
-    (d / "game.conf").write_text(conf_text(profile))
+    (d / "game.conf").write_text(conf_text(profile, src.name))
     launcher = d / "launch-quarantine.sh"
     launcher.write_text(LAUNCHER_TEXT)
     launcher.chmod(0o755)

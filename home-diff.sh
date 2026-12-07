@@ -132,7 +132,7 @@ case "$MODE" in
     done
 
     # everything else that changed in the private home (not a persistence path: informational, listed in full in the log)
-    if [ -f "$SNAPDIR/home.files" ] && [ -s "$NOW/home.files" -o -s "$SNAPDIR/home.files" ]; then
+    if [ -f "$SNAPDIR/home.files" ] && { [ -s "$NOW/home.files" ] || [ -s "$SNAPDIR/home.files" ]; }; then
       declare -A FB=() FA=()
       while IFS=$'\t' read -r n sz mt; do [ -n "$n" ] && FB[$n]="$sz:$mt"; done < "$SNAPDIR/home.files"
       while IFS=$'\t' read -r n sz mt; do [ -n "$n" ] && FA[$n]="$sz:$mt"; done < "$NOW/home.files"

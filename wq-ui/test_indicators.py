@@ -106,4 +106,31 @@ eq("entry 0 (a DLL without one) is fine", I.pe_structure_flags([S(".text", 4096,
 eq("thin imports", list(I.pe_structure_flags([S(".text", 4096, 4096, 4096, CODE)], 4100, {"loadlibrarya", "getprocaddress"}, False, 1 << 20)), ["pe_thin_imports"])
 eq("thin imports ignore .NET and tiny files", I.pe_structure_flags([S(".text", 4096, 4096, 4096, CODE)], 4100, {"loadlibrarya"}, True, 1 << 20), {})
 eq("thin imports need only loader functions", I.pe_structure_flags([S(".text", 4096, 4096, 4096, CODE)], 4100, {"loadlibrarya", "createfilea"}, False, 1 << 20), {})
+
+# scan_many: files spread over child processes give exactly what scanning them one by one gives
+import tempfile as _tf
+with _tf.TemporaryDirectory() as _d:
+    _jobs = []
+    for _i in range(12):
+        _p = os.path.join(_d, "f%d.bin" % _i)
+        _body = os.urandom(3 << 20)
+        if _i % 3 == 0:
+            _body += b"vssadmin delete shadows /all"
+        if _i % 4 == 1:
+            _body += "powershell -w hidden -ep bypass x".encode("utf-16le") + b"schtasks /create"
+        open(_p, "wb").write(_body)
+        _jobs.append((_p, len(_body), _i % 2 == 0))
+    _jobs.append((os.path.join(_d, "missing.bin"), 100, False))          # vanished file: no result, no crash
+    I.reset_budget(); _ser = I.scan_many(_jobs, 1)
+    I.reset_budget(); _par = I.scan_many(_jobs, 3)
+    eq("scan_many: children give the serial result", _par, _ser)
+    eq("scan_many: markers were really found", sum(1 for f, _e in _ser if f), 6)
+    _real = I._run_child
+    I._run_child = lambda b, dl: {}                                          # every child fails: redone in-process
+    I.reset_budget(); _fb = I.scan_many(_jobs, 3)
+    I._run_child = _real
+    eq("scan_many: failed children are redone in-process", _fb, _ser)
+    I.reset_budget(); I._budget["left"] = 8 << 20                            # budget runs out partway: same files read
+    _a = I.scan_many(_jobs, 1); I._budget["left"] = 8 << 20; _b = I.scan_many(_jobs, 3)
+    eq("scan_many: a spent budget cuts off the same files", _b, _a)
 print("indicators: ok")

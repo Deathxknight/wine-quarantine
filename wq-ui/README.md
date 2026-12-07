@@ -36,7 +36,7 @@ Needs PySide6. `integrate.py` keeps backups as `<file>.wq-orig` and supports `--
 
 ## Toolbar
 
-* **Add** opens a menu: New game…, Set executable…, Attach a shell script (before launch / after exit), Hide a /dev device…, Open game folder.
+* **Add** opens a menu: New game…, Set executable…, Attach a shell script (before launch / after exit), Hide a /dev device…, Open game folder. Right-clicking a game also offers Open logs folder and Copy game path.
 * **Launch / Stop** start and stop the selected games. Double-click a game to launch it.
 * **Rescan** re-reads the games from disk. **Remove** moves the selected game to the Trash.
 * **Settings** sets the quarantine folder, theme, font override and custom CSS. **Debug** opens the checks and report builder.
@@ -47,6 +47,7 @@ Needs PySide6. `integrate.py` keeps backups as `<file>.wq-orig` and supports `--
 * **Shield** ring next to each game's name: a score from 0 to 100 and a grade (A 90+, B 75+, C 55+, D 35+, F), green, amber or red. It says how much of the sandbox is still switched on for that game, read from the same effective settings the launcher uses. Hover for what is costing points. See [Shield](#shield).
 * **Filter** box above the list (Ctrl+F) narrows it by name or executable. Selected games always stay visible.
 * **Last run** shows the result of each game's latest run, read from its logs: `✓ clean`, `⚠ N notes`, `✗ N alerts`, `✗ launch blocked` or `✗ sandbox leak`, plus how long ago. It follows the same priority as the verdict printed by `summarize-run.sh`. When a run ends with a problem and you are on another tab, the Monitor and Runs tabs get a dot.
+* **Click a column header** to sort the list by it; click again to reverse. Last run sorts by time (newest first when descending) and Network by how open it is. The choice is remembered.
 * **Right-click the header** to show or hide columns. Display is hidden by default; the choice is remembered.
 * The status bar shows the game count and how many are running. The window, splitter, tab, selected games and columns are restored next start (kept in `~/.config/wq-ui/settings.json`).
 * Shortcuts: Ctrl+N new game, Ctrl+Enter launch, Ctrl+. stop, Ctrl+F filter, Ctrl+1 to Ctrl+6 switch tabs, Ctrl+S apply, Ctrl+, settings, F5 rescan.
@@ -146,6 +147,14 @@ One table of what the scanners found, read from the game's alert logs. Each row 
 
 A finding is a lead, not a verdict. See [pre-launch scanning](../docs/TECHNICAL.md#pre-launch-scanning) for how points and rule severities decide whether a launch is refused.
 
+## Report tab
+
+The report of one run, shown inside the window (the same page `wq-graph.py` writes, so it also opens in a browser). It opens on a **Summary**: the verdict, the main reasons as buttons that jump to the finding, one sentence on what to do next, and the findings grouped by meaning. Processes, Files, Scanners, Registry, Network, Timeline and the Graph are the other tabs of the page.
+
+* The drop-down at the top picks the run: **Latest run** follows a run that is still going, the rest are older runs (newest first, with their alert count). An older run is built once, into its own `graph-<time>.html`; `graph-latest.html` is never replaced by it.
+* **Logs** opens the game's logs folder. **Save copy…** saves the page as one HTML file. **Open in browser** and **Reload** do what they say. **Hide games** gives the report the whole window.
+* When a run ends with an alert, the Report tab gets a dot and the status bar shows **View report**. *Settings > After a run* can also open the tab by itself, but only when the game that ended is the one selected.
+
 ## Themes
 
 Settings > Theme offers *Follow system*, *Light*, *Dark* and these built-in themes:
@@ -198,6 +207,7 @@ Fonts only change how text looks. wq-ui does not run anything from them. Only in
 * **Runs**: history of recent runs, the sandbox's own pre-launch check and a timeline of what happened.
 * **Entropy**: how random each part of a file looks, to spot packed or encrypted code. See [Entropy tab](#entropy-tab).
 * **Findings**: everything YARA, capa, ClamAV and the pre-launch checks found, in one table. See [Findings tab](#findings-tab).
+* **Report**: one run explained, with a run picker. See [Report tab](#report-tab).
 
 Boxes show the effective value: this game's setting, else the default profile, else stock. A box in the middle state means the selected games differ.
 
@@ -256,6 +266,10 @@ Underneath is a preview of what the learn-mode recording would become: how many 
 
 ## Tests
 
+Run everything from the project folder with `./run-tests.sh`. It prints one line per test and a summary, skips the tests that need PySide6 when it is not installed, and exits non-zero if anything failed. Pass words to run a subset (`./run-tests.sh core xray`). Some shell tests take a few minutes; `WQ_TEST_TIMEOUT=seconds` changes the per-test cap (default 300).
+
+To run single tests by hand:
+
 ```bash
 python3 wq-ui/test_core.py
 python3 wq-ui/test_xray.py
@@ -305,3 +319,53 @@ selected it tests the saved defaults.
 - **Copy report** puts the full result and the diff on the clipboard. `probe.sh` can also be run by hand as a
   native game (`--quiet`, `--net-target HOST:PORT`).
 - Tests: `python3 wq-ui/test_probe.py`, `python3 wq-ui/test_sandboxtest_qt.py` (offscreen, needs PySide6).
+
+## Shell (Protection tab button next to Relax, Ctrl+Shift+T)
+
+Opens a terminal with an interactive `bash` **inside** the sandbox, using the selected game's profile (or the saved
+defaults with no game selected). Use it to poke at what the jail allows by hand after *Test sandbox* shows something odd.
+
+- Same mechanism as Test sandbox: a throwaway native game, `<QROOT>/_sandbox-shell`, recreated on every click, with
+  `EXE=shell.sh`. Its `game/` folder is empty and its home is private, so it is **not** the game's own files. Hooks and
+  ClamAV are off, as for the test. The verifier and monitor still run, so a profile that would refuse a game refuses the shell.
+- The terminal comes from the same detection as the alert window (`ALERT_TERMINAL` in `config.local.sh` to force one).
+  When the shell exits the window waits for Enter, so a refused launch can be read.
+- `shell.sh` re-attaches bash to the terminal itself (the launcher gives games `/dev/null` and a log pipe).
+- **While the game is running** the button asks: *Inside the running sandbox* or *Separate new sandbox*. The first
+  opens the shell in the game's own sandbox (see "Inside a running game" below). The second says to stop the game first:
+  a separate sandbox can't run next to it.
+
+## CMD (Protection tab button next to Shell, Ctrl+Shift+M; Wine games only)
+
+Opens a terminal with Wine's `cmd.exe` **inside** the sandbox, in the selected Wine game's **own prefix**, using its
+profile. Shell above is a throwaway bash with the game's profile; CMD is the real thing: the prefix you installed into,
+`C:` and `Z:` as the game sees them, `reg`, `regedit`, `wineboot` and anything under `game/` and `prefix/`.
+
+- It is a one-time launch of the game, the same mechanism as *Run setup file* (`WQ_RUN_EXE=@prefix/drive_c/windows/system32/cmd.exe`,
+  `game.conf` is not changed), plus `WQ_WINE_CMD=1`, which makes `_umu-run-wrapper` attach cmd.exe to the terminal
+  (the launcher gives games `/dev/null`) and start in `game/`. No Wine virtual desktop: a console program needs no display.
+- Everything a real launch does still runs: pre-launch scan, sandbox verification, monitor, registry diff, ClamAV/YARA after
+  the run and the X-Ray baseline. So a game the pre-launch scan refuses gets no CMD either.
+- The kill switch is off for a CMD session (`WQ_WINE_CMD=1` is read by `monitor.sh`), and the `cmd.exe` you opened is logged
+  as INFO instead of a "suspicious process" alert. Everything else is still logged, and `cmd /c` with a pipe still alerts.
+- The prefix has to exist (launch the game once), and cmd.exe has to be a plain file inside it. The game can't be launched
+  while its CMD is open, and the other way round.
+- Test: `python3 wq-ui/test_wine_cmd_ui.py` (offscreen, needs PySide6) and `bash wq-ui/test_umu_wrapper.sh`.
+
+### Inside a running game (Shell and CMD)
+
+With the selected game running, Shell and CMD ask whether to open **inside the running sandbox** or in a separate one.
+Inside means the game's own jail, so you can look at what it sees right now: its files, its processes, its Wine prefix.
+
+- The launchers start the game's firejail with `--name=wq-<12 hex>` (`wq_sandbox_name` in `lib-firejail.sh`, the same
+  value as `wq_join.sandbox_name`). `wq-ui/join-sandbox.sh <name> shell|cmd` runs `firejail --join=<name>` and re-runs
+  itself inside, where it takes the environment of the program the sandbox is running, then starts `shell.sh`, or
+  `_umu-run-wrapper` with the prefix's `cmd.exe` (`WQ_WINE_CMD=1`, `PROTON_VERB=run` so it does not wait for the game's
+  wineserver to exit).
+- Same mounts, private home and tmp, seccomp filter and capabilities as the game. Nothing is launched: no scan, no
+  baseline, no new run record.
+- `monitor.sh` follows the game's process tree and a joined session is not part of it, so what you start there is not
+  flagged and cannot trigger the kill switch. File changes are still seen (monitor, X-Ray, report).
+- When the game ends the sandbox takes the session with it. A game started before this change has no name: stop it and
+  launch it again. The project path must have no spaces or quotes (firejail passes the command on as one string).
+- Test: `bash wq-ui/test_join.sh` (stub firejail, no sandbox needed).

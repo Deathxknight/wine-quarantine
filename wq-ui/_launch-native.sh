@@ -18,6 +18,8 @@ QROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 source "$QROOT/config.sh" || { echo "FATAL: cannot load $QROOT/config.sh" >&2; exit 1; }
 # shellcheck source=/dev/null
 source "$QROOT/lib-firejail.sh" || { echo "FATAL: cannot load $QROOT/lib-firejail.sh" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$QROOT/lib-bait.sh" 2>/dev/null || true   # decoy credential files for stealers; optional, nothing else depends on it
 for b in firejail inotifywait; do
   command -v "$b" >/dev/null 2>&1 || { echo "FATAL: $b is not installed" >&2; exit 1; }
 done
@@ -87,12 +89,18 @@ export WQ_RUNNER=native
 wq_scrub_env_args   # sets WQ_ENV_SCRUB: "-u NAME" for every secret-looking variable of this shell
 WQ_LIMITS_SUPPORTED=1   # the firejail call below uses WQ_LIMIT_PREFIX
 apply_game_profile "$GAMEDIR"
+wq_nogroups_policy   # same NVIDIA / FJ_NO_GPU rule as the Wine launcher (lib-firejail.sh)
 
 # private home that persists, instead of firejail's throwaway one
 NATIVE_HOME="${WQ_NATIVE_HOME:-$GAMEDIR/home}"
 FJ_ARGS=()
 WQ_MONITOR_PRIVATE=0
+WQ_NATIVE_NODISPLAY=()
 for a in "${QUARANTINE_FIREJAIL_ARGS[@]}"; do
+  # Shell sessions (wq-ui sets WQ_NO_XEPHYR=1) show no window: no private X server, no display
+  if [ "${WQ_NO_XEPHYR:-0}" = 1 ]; then
+    case "$a" in --x11|--x11=*|--xephyr-screen=*) WQ_NATIVE_NODISPLAY=(-u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY); continue ;; esac
+  fi
   if [ "$a" = "--private" ]; then
     mkdir -p "$NATIVE_HOME"
     FJ_ARGS+=("--private=$NATIVE_HOME")
@@ -124,6 +132,11 @@ if [ "${NATIVE_VERIFY:-1}" = 1 ] && [ -f "$QROOT/verify-sandbox.sh" ] && [ -f "$
     WL_ARGS+=("--whitelist=$_qr/$_f" "--read-only=$_qr/$_f")
   done
 fi
+# Shell button "inside the running sandbox": firejail --join runs join-sandbox.sh in the jail, so _join-inside.sh must exist there (launcher root: a subfolder file is unreadable in the jail)
+for _f in _join-inside.sh; do
+  _qr="$(readlink -f "$QROOT")"
+  [ -f "$_qr/$_f" ] && WL_ARGS+=("--whitelist=$_qr/$_f" "--read-only=$_qr/$_f")
+done
 export WQ_NATIVE_VERIFY QVERIFY_MODE=native QVERIFY_GAMEDIR="$GAMEDIR"
 mapfile -t -O "${#WL_ARGS[@]}" WL_ARGS < <(profile_extra_whitelist_args)
 mapfile -t BL_ARGS < <(build_blacklist_args)
@@ -140,10 +153,16 @@ if ! wq_firejail_check "${FJ_ARGS[@]}" "${WL_ARGS[@]}" "${BL_ARGS[@]}"; then
   exit 97
 fi
 
+# decoy credential files go into the private home before the snapshot, so the home diff does not report them as new
+! declare -F wq_bait_plant >/dev/null 2>&1 || wq_bait_plant "$GAMEDIR" native || true
+# the UI took the X-Ray baseline before this launch, so the decoys are not in it yet: count them as existing files
+[ -f "$QROOT/wq-ui/wq_xray_core.py" ] && command -v python3 >/dev/null 2>&1 && python3 "$QROOT/wq-ui/wq_xray_core.py" --merge-bait "$GAMEDIR" || true
 "$QROOT/home-diff.sh" snapshot "$GAMEDIR"
+# the snapshot just read ~/.ssh: reset the decoys' access time now, so a read from here on is the first one
+! declare -F wq_bait_arm >/dev/null 2>&1 || wq_bait_arm "$GAMEDIR" || true
 
-${WQ_LIMIT_PREFIX[@]+"${WQ_LIMIT_PREFIX[@]}"} env -u DBUS_SESSION_BUS_ADDRESS -u SSH_AUTH_SOCK ${WQ_ENV_SCRUB[@]+"${WQ_ENV_SCRUB[@]}"} \
-  firejail "${FJ_ARGS[@]}" "${WL_ARGS[@]}" "${BL_ARGS[@]}" -- \
+${WQ_LIMIT_PREFIX[@]+"${WQ_LIMIT_PREFIX[@]}"} env -u DBUS_SESSION_BUS_ADDRESS -u SSH_AUTH_SOCK ${WQ_NATIVE_NODISPLAY[@]+"${WQ_NATIVE_NODISPLAY[@]}"} ${WQ_ENV_SCRUB[@]+"${WQ_ENV_SCRUB[@]}"} \
+  firejail --name="$(wq_sandbox_name "$GAMENAME")" "${FJ_ARGS[@]}" "${WL_ARGS[@]}" "${BL_ARGS[@]}" -- \
     bash -c '
       # preflight: refuse to start the game if the jail is leaking (QVERIFY_SKIP lists the
       # profile opt-outs). First the generic verifier, then the extra native checks below.

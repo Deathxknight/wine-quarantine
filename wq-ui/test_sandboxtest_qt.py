@@ -84,7 +84,7 @@ check(d2.name == probe.DEFAULTS_KEY, "no game selected tests the defaults")
 
 # the main window gets the action
 try:
-    import wq_ui
+    import wq_ui  # noqa: F401
     from wq_ui import MainWindow
     check(hasattr(MainWindow, "test_sandbox"), "MainWindow.test_sandbox exists")
 except Exception as e:

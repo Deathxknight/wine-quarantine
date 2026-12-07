@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # wq-ui/profile.sh - per-game firejail profile, written by the Qt UI.
 #
 # Sourced at the end of config.sh (see integrate.py). Settings are read as
@@ -11,6 +12,8 @@
 #   FJ_PRIVATE_HOME FJ_PRIVATE_TMP FJ_NONEWPRIVS FJ_CAPS_DROP FJ_NODBUS
 #   FJ_SECCOMP FJ_NOROOT FJ_NOSOUND FJ_NOU2F FJ_NOVIDEO FJ_NOTV FJ_NODVD
 #   FJ_NOGROUPS FJ_PRIVATE_DEV FJ_NOINPUT FJ_BLOCK_SOCKETS FJ_RESTRICT_NS   (UI checkboxes)
+#   FJ_UMU_RO  1 = the shared umu data folder is read-only while the game runs (not during the prefix bootstrap). Default 0.
+#   FJ_NO_GPU  1 = --no3d + software rendering; makes --nogroups work on NVIDIA. Default 0.
 #   FJ_BLOCK_MEDIA  1 = hide /media, /run/media and /mnt (other drives). Default 1. A path that
 #                   holds the game, umu data or a whitelisted path is left alone.
 #   FJ_HIDE_SIBLINGS 1 = hide the other entries next to the game folder (the launcher's files,
@@ -331,10 +334,72 @@ _wq_need_paths() {
     return 0
 }
 
+# _wq_host_x11_cookie <gamedir>
+# With Xephyr off the game talks to the real X server. The jail has a private $HOME, and on a Wayland desktop
+# the X authority file (Xwayland's) lives in /run/user/..., which the jail doesn't see, so the server refused
+# the game with "Authorization required" and nothing opened. Extract just this display's cookie into a file
+# in the game's own folder; apply_game_profile points XAUTHORITY at it and profile_extra_whitelist_args
+# makes it visible, read-only. Prints the path, or nothing (and returns 1) when there is no cookie to give.
+_wq_host_x11_cookie() {
+    local gd="$1" src="${XAUTHORITY:-$HOME/.Xauthority}" dst="$1/.xauth"
+    rm -f -- "$dst"
+    [ -n "${DISPLAY:-}" ] && [ -r "$src" ] || return 1
+    (
+        umask 077
+        if command -v xauth >/dev/null 2>&1; then
+            xauth -f "$src" nextract - "$DISPLAY" 2>/dev/null | xauth -f "$dst" nmerge - >/dev/null 2>&1 || true
+        fi
+        # no xauth, or no entry for this display: the file only holds what the desktop made it for
+        [ -s "$dst" ] || cp -- "$src" "$dst" 2>/dev/null
+    ) || true
+    [ -s "$dst" ] || return 1
+    printf '%s' "$dst"
+}
+
+# Unix sockets under /run (system daemons: lactd, cloudflare-warp, pcscd, cups, avahi, ...) that this user can
+# connect to. --net=none does not stop these: they are files, not network. The fixed list in apply_game_profile only
+# knows the usual ones, so this sweeps what is really there. Prints what to hide, one path per line: a socket inside
+# a subfolder of /run hides that whole folder (firejail does not reliably hide a lone socket), a socket directly in
+# /run hides the file. Left alone: the session runtime dir (hidden separately), firejail's own, D-Bus (FJ_NODBUS
+# decides those), /run/media (FJ_BLOCK_MEDIA), and PulseAudio/PipeWire system sockets (sound).
+# WQ_SOCKET_SWEEP=0 turns it off. Argument: the directory to sweep (default /run; a test hook).
+_wq_extra_run_sockets() {
+    local base="${1:-/run}" p rel top seen=$'\n'
+    [ "${WQ_SOCKET_SWEEP:-1}" = 0 ] && return 0
+    [ -d "$base" ] || return 0
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        rel="${p#"$base"/}"
+        case "$rel" in */*) top="$base/${rel%%/*}" ;; *) top="$p" ;; esac
+        case "$seen" in *$'\n'"$top"$'\n'*) continue ;; esac
+        seen="$seen$top"$'\n'
+        printf '%s\n' "$top"
+    done < <(find "$base" -maxdepth 3 \( -path "$base/user" -o -path "$base/firejail" -o -path "$base/dbus" \
+                 -o -path "$base/media" -o -path "$base/pulse" -o -path "$base/pipewire" \) -prune \
+                 -o -type s -writable -print 2>/dev/null | sort)
+}
+
+# _wq_audio_whitelist_ok <runtime dir> <entry>...
+# Sound lives in the runtime dir: PipeWire's socket (pipewire-0) and PulseAudio's (pulse/native). The dir is hidden as
+# a whole below, so a game could not reach either and was silent even with "Block audio" off. firejail can instead
+# put an empty tmpfs over the dir and bind just the named entries into it: the audio sockets stay, everything else
+# is gone, which hides as much as the blacklist did. That is checked here on this machine, by running firejail once:
+# the dir inside the jail has to hold exactly the entries asked for (a firejail that refuses the option, or accepts it
+# without hiding the rest, fails the check and the whole dir stays blacklisted). Succeeds when it holds.
+# No firejail installed: nothing to check against, so succeed (nothing can launch without it anyway).
+_wq_audio_whitelist_ok() {
+    local rtd="$1" p want got args=(); shift
+    command -v firejail >/dev/null 2>&1 || return 0
+    for p in "$@"; do args+=("--whitelist=$p"); done
+    want="$(for p in "$@"; do basename -- "$p"; done | sort)"
+    got="$(timeout 15 firejail --quiet --noprofile "${args[@]}" -- ls -A -- "$rtd" 2>/dev/null | sort)" || return 1
+    [ "$got" = "$want" ]
+}
+
 apply_game_profile() {
-    local gd="$1" a size iface mode nf nf6 dns p rp sc scx line bad=0 dup x tmax mmax
+    local gd="$1" a size iface mode nf nf6 dns p rp sc scx line bad=0 dup x tmax mmax rtd snd=()
     local props=()
-    local keep=() add=() skip=() fj_var_bl=()
+    local keep=() add=() skip=() fj_var_bl=() _wq_extra
 
     for a in "${QUARANTINE_FIREJAIL_ARGS[@]}"; do
         case "$a" in
@@ -342,7 +407,8 @@ apply_game_profile() {
             --nodbus|--seccomp.drop=*|--noroot|--nosound|--nou2f|--novideo|--notv|\
             --nodvd|--machine-id|--x11|--x11=*|--xephyr-screen=*|--trace|--trace=*|\
             --env=PROTON_ENABLE_WAYLAND=*|--env=XDG_SESSION_TYPE=*|--rmenv=SDL_VIDEODRIVER|--env=WQ_XEPHYR_SIZE=*|\
-            --nogroups|--private-dev|--noinput|--restrict-namespaces|--ipc-namespace|--protocol=*|--memory-deny-write-execute|\
+            --nogroups|--private-dev|--noinput|--no3d|--env=LIBGL_ALWAYS_SOFTWARE=*|--env=__GLX_VENDOR_LIBRARY_NAME=*|\
+            --env=PROTON_USE_WINED3D=*|--env=PROTON_ENABLE_NVAPI=*|--restrict-namespaces|--ipc-namespace|--protocol=*|--memory-deny-write-execute|\
             --blacklist=/run/docker.sock|--blacklist=/var/run/docker.sock|\
             --blacklist=/run/libvirt|--blacklist=/var/run/libvirt|\
             --blacklist=/run/podman|--blacklist=/run/user/*/podman|\
@@ -350,6 +416,7 @@ apply_game_profile() {
             --blacklist=/run/systemd/private|--blacklist=/run/containerd|\
             --blacklist=/run/user/*/systemd|--blacklist=/run/user/*/gnupg|--blacklist=/run/user/*/gcr|\
             --blacklist=/run/user/*/keyring|--blacklist=/run/user/*/ssh-agent.socket|\
+            --whitelist=/run/user/*/pulse|--whitelist=/run/user/*/pipewire-0|\
             --blacklist=/media|--blacklist=/run/media|--blacklist=/mnt|\
             --profile="$gd"/logs/.fj-blacklist.profile) ;;
             *) keep+=("$a") ;;
@@ -386,6 +453,14 @@ apply_game_profile() {
     if _wq_on "$gd" FJ_NOVIDEO      0; then add+=(--novideo); fi
     if _wq_on "$gd" FJ_NOTV         0; then add+=(--notv); fi
     if _wq_on "$gd" FJ_NODVD        0; then add+=(--nodvd); fi
+    # No GPU: --no3d hides /dev/dri, /dev/nvidia* and friends. Without a GPU the game has to draw on the CPU,
+    # so point libglvnd at Mesa (llvmpipe) instead of the NVIDIA libraries that now have no device, and make
+    # Proton use WineD3D (OpenGL) instead of DXVK (Vulkan). Firejail also stops ignoring --nogroups on NVIDIA
+    # once the GPU is hidden, which is the point of this switch.
+    if _wq_on "$gd" FJ_NO_GPU       0; then
+        add+=(--no3d --env=LIBGL_ALWAYS_SOFTWARE=1 --env=__GLX_VENDOR_LIBRARY_NAME=mesa
+              --env=PROTON_USE_WINED3D=1 --env=PROTON_ENABLE_NVAPI=0)
+    fi
 
     # --noprofile (see config.sh) turns off firejail's default hardening, so these have to be asked
     # for explicitly. Default ON, set the key to 0 to opt out.
@@ -414,8 +489,22 @@ apply_game_profile() {
         # Directory-level first. Firejail hides a blacklisted directory (it stays as an empty
         # mode-000 placeholder); the per-file entries below are not reliably hidden for sockets,
         # FIFOs or plain files, so the directory is what actually closes them.
-        if [ -d "${WQ_RUNTIME_DIR:-/run/user/$(id -u)}" ]; then
-            add+=("--blacklist=${WQ_RUNTIME_DIR:-/run/user/$(id -u)}")
+        # The audio sockets are the one thing in it a game needs (unless "Block audio" is on): see
+        # _wq_audio_whitelist_ok. When they can be let through, the dir is replaced by a tmpfs holding only them
+        # instead of being blacklisted; otherwise it is blacklisted whole and the game is silent (said below).
+        rtd="${WQ_RUNTIME_DIR:-/run/user/$(id -u)}"
+        if [ -d "$rtd" ]; then
+            if ! _wq_on "$gd" FJ_NOSOUND 0; then
+                for p in pulse pipewire-0; do
+                    [ -e "$rtd/$p" ] && snd+=("$rtd/$p")
+                done
+            fi
+            if [ "${#snd[@]}" -gt 0 ] && _wq_audio_whitelist_ok "$rtd" "${snd[@]}"; then
+                for p in "${snd[@]}"; do add+=("--whitelist=$p"); done
+            else
+                add+=("--blacklist=$rtd")
+                [ "${#snd[@]}" -eq 0 ] || echo "wq: this firejail would not let the audio sockets through the hidden runtime dir: the game will have no sound (FJ_BLOCK_SOCKETS=0 shares the whole dir instead)" >&2
+            fi
         fi
         for p in systemd gnupg gcr keyring ssh-agent.socket hypr \
                  uwsm uwsm-app-daemon-in uwsm-app-daemon-out uwsm-app.lock \
@@ -439,6 +528,13 @@ apply_game_profile() {
         for p in /run/systemd/io.systemd.*; do
             if [ -e "$p" ]; then add+=("--blacklist=$p"); fi
         done
+        # Whatever else is listening under /run (see _wq_extra_run_sockets).
+        _wq_extra=""
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            add+=("--blacklist=$p"); _wq_extra="$_wq_extra $p"
+        done < <(_wq_extra_run_sockets /run)
+        [ -z "$_wq_extra" ] || echo "wq: also hiding other system sockets:$_wq_extra (WQ_SOCKET_SWEEP=0 to leave them)" >&2
     else skip+=(sockets); fi
     _wq_ns_default=0; [ "${WQ_RUNNER:-}" = native ] && _wq_ns_default=1
     if _wq_on "$gd" FJ_RESTRICT_NS "$_wq_ns_default"; then add+=(--restrict-namespaces); else skip+=(ns); fi
@@ -486,7 +582,7 @@ apply_game_profile() {
     else skip+=(media); fi
 
     # neighbours of the game folder. It sits next to the launcher and every other game, so their
-    # configs, logs and saves would be readable unless hidden. The three launcher files the sandbox
+    # configs, logs and saves would be readable unless hidden. The launcher files the sandbox
     # needs stay visible, and so does a neighbour that holds something the game needs (reported).
     QVERIFY_SIBLINGS_HIDDEN=""
     if _wq_on "$gd" FJ_HIDE_SIBLINGS 1; then
@@ -496,7 +592,7 @@ apply_game_profile() {
         while IFS= read -r sib; do
             [ -n "$sib" ] || continue
             [ "$sib" = "$gname" ] && continue
-            case "$sib" in verify-sandbox.sh|verify-sandbox.sha256|_umu-run-wrapper) continue ;; esac
+            case "$sib" in verify-sandbox.sh|verify-sandbox.sha256|_umu-run-wrapper|_join-inside.sh) continue ;; esac
             srp="$(readlink -f -- "$par/$sib" 2>/dev/null || true)"
             [ -n "$srp" ] && [ "$srp" != / ] || continue
             hit2=""
@@ -582,6 +678,16 @@ apply_game_profile() {
         fi
         # _umu-run-wrapper runs Windows games in a Wine virtual desktop of this size (see there)
         add+=("--env=WQ_XEPHYR_SIZE=$size")
+    else
+        # host X11 (GPU, but the game can read your keystrokes and screen): give it the cookie it needs
+        if [ -n "${DISPLAY:-}" ]; then
+            if x=$(_wq_host_x11_cookie "$gd"); then
+                add+=("--env=XAUTHORITY=$x")
+                echo "wq: Xephyr is off: the game shares your X server ($DISPLAY) and can see your screen and keystrokes" >&2
+            else
+                echo "wq: Xephyr is off but no X authority cookie was found for $DISPLAY (XAUTHORITY=${XAUTHORITY:-unset}): the game will probably be refused by the X server" >&2
+            fi
+        fi
     fi
 
     # extra /dev nodes hidden from the game
@@ -740,6 +846,35 @@ apply_game_profile() {
     return 0
 }
 
+# FJ_UMU_RO: args that make the umu data folder read-only for the GAME run. The launcher appends them after its own
+# --read-write for that folder (firejail applies mount options in order, so the last one wins) and only on the game's
+# firejail call, so the prefix bootstrap, which may need to write there, is unaffected.
+# Usage in _launch-core.sh:  mapfile -t UMU_RO_ARGS < <(profile_umu_ro_args "$UMU_DATA")
+profile_umu_ro_args() {
+    local gd="${GAMEDIR:?GAMEDIR not set}" u="${1:-}"
+    local _d _ref
+    _wq_on "$gd" FJ_UMU_RO 0 && [ -n "$u" ] && [ -d "$u" ] || return 0
+    printf -- '--read-only=%s\n' "$(readlink -f "$u")"
+    # One exception: pressure-vessel opens an empty ".ref" lock file (marks the runtime as in use) read-write, at
+    # a few levels of the runtime folder. On a read-only mount that fails with "Read-only file system" and the
+    # game never starts. Create each file here, on the host, and give the sandbox write access to those files
+    # only. They come after the --read-only above on purpose (firejail applies mount options in order).
+    for _d in "$(readlink -f "$u")"/umu/steamrt* "$(readlink -f "$u")"/umu/steamrt*/*_platform_* \
+              "$(readlink -f "$u")"/umu/steamrt*/*_platform_*/files; do
+        [ -d "$_d" ] && [ ! -L "$_d" ] || continue
+        _ref="$_d/.ref"
+        [ -e "$_ref" ] || : > "$_ref" 2>/dev/null || continue
+        [ -f "$_ref" ] && [ ! -L "$_ref" ] && printf -- '--read-write=%s\n' "$_ref"
+    done
+    # pressure-vessel also keeps its scratch space in "<runtime>/var" (the .ref lock there, plus a temporary copy of
+    # the runtime for each run, tmp-XXXXXX, deleted again once nothing uses it). That folder has to be writable;
+    # the runtime itself (files/, the Proton build, the rest of the umu data) stays read-only.
+    for _d in "$(readlink -f "$u")"/umu/steamrt*/var; do
+        [ -d "$_d" ] && [ ! -L "$_d" ] && printf -- '--read-write=%s\n' "$_d"
+    done
+    return 0
+}
+
 # Extra --whitelist args for FJ_WL_RW / FJ_WL_RO (per game + defaults).
 # Usage in _launch-core.sh:  mapfile -t -O "${#WL_ARGS[@]}" WL_ARGS < <(profile_extra_whitelist_args)
 profile_extra_whitelist_args() {
@@ -749,6 +884,11 @@ profile_extra_whitelist_args() {
     # the read-only has to come last to win.
     if _wq_on "$gd" FJ_GAME_RO 0 && [ -d "$gd/game" ]; then
         printf -- '--read-only=%s\n' "$(readlink -f "$gd/game")"
+    fi
+    # host X11 cookie (see _wq_host_x11_cookie); only when Xephyr is off
+    if ! _wq_on "$gd" FJ_XEPHYR 0 && [ -s "$gd/.xauth" ]; then
+        rp="$(readlink -f "$gd/.xauth")"
+        printf -- '--whitelist=%s\n--read-only=%s\n' "$rp" "$rp"
     fi
     for kind in RW RO; do
         while IFS= read -r p; do

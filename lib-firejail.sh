@@ -1,6 +1,45 @@
 #!/bin/bash
 # lib-firejail.sh - sourced by _launch-core.sh and wq-ui/_launch-native.sh (not run).
 
+# wq_nogroups_policy: call after apply_game_profile, in every launcher (Wine and native), so they agree.
+# With an NVIDIA driver loaded firejail prints "NVIDIA card detected, nogroups command ignored", with or without
+# --no3d. It does not keep every group though: on one such box it dropped docker, wheel, libvirt, wireshark and uucp
+# and kept only the groups that own device nodes (lp, input). So the verifier reports the leftover groups as DEGRADED
+# and still refuses when one of them is root-equivalent (docker, disk, sudo...).
+# WQ_NOGROUPS_STRICT=1 forces a refusal on any leftover group.
+wq_nogroups_policy() {
+  local a no3d=0
+  for a in "${QUARANTINE_FIREJAIL_ARGS[@]}"; do [ "$a" = "--no3d" ] && no3d=1; done
+  if [ "$no3d" -eq 1 ]; then
+    echo "wq: GPU access is OFF for this game (FJ_NO_GPU): software rendering, expect low frame rates and some games not starting." >&2
+  fi
+  if [ -z "${WQ_NOGROUPS_STRICT:-}" ] && [ -e /proc/driver/nvidia/version ]; then
+    export QVERIFY_NOGROUPS_STRICT=0
+  fi
+}
+
+# wq_sandbox_name <game folder name>
+# The name the game's own firejail sandbox gets (--name=). wq-ui joins a RUNNING game's sandbox by it for the
+# Shell and CMD buttons (firejail --join=NAME). Hash only, so odd folder names are no problem. wq_join.sandbox_name
+# in wq-ui computes the same value (test_join.py checks they agree).
+wq_sandbox_name() {
+  printf 'wq-%s' "$(printf '%s' "$1" | sha1sum | cut -c1-12)"
+}
+
+# wq_drop_x11 <firejail args...>
+# Fills WQ_NOX11 with the same arguments minus the private X server (--x11[=...], --xephyr-screen=...).
+# firejail's --x11=xephyr opens a visible Xephyr window ("firejail x11 sandbox") every time it starts, which
+# is wrong for runs that show nothing: the dry-run check, the prefix bootstrap, and Shell / CMD sessions
+# (wq-ui sets WQ_NO_XEPHYR=1 for those). Only the real game run keeps its Xephyr.
+WQ_NOX11=()
+wq_drop_x11() {
+  local a
+  WQ_NOX11=()
+  for a in "$@"; do
+    case "$a" in --x11|--x11=*|--xephyr-screen=*) ;; *) WQ_NOX11+=("$a") ;; esac
+  done
+}
+
 # wq_firejail_check <firejail args...>
 # Dry-run the exact firejail arguments with `true` as the program. firejail refuses some option
 # combinations before anything runs (an option its build does not support, a missing helper). Without
@@ -9,6 +48,8 @@
 # makes summarize-run.sh report LAUNCH BLOCKED. Returns non-zero when firejail refuses.
 wq_firejail_check() {
   local err rc=0
+  # no Xephyr for the dry run: it would flash a window for nothing (WQ_X11_CHECK=1 keeps it)
+  if [ "${WQ_X11_CHECK:-0}" != 1 ]; then wq_drop_x11 "$@"; set -- ${WQ_NOX11[@]+"${WQ_NOX11[@]}"}; fi
   err="$(firejail "$@" -- true 2>&1 >/dev/null)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "wq: firejail refused these options (exit $rc):" >&2

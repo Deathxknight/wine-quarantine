@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # lib-runtime.sh - recognise the DLLs and EXEs that Proton puts into a Wine prefix.
 #
 # A system32 write that matches the Proton build's own file (same name AND same SHA-256) is what

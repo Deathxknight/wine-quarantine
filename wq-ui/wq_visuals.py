@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import math
 import time
-from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QTextOption
@@ -193,8 +192,12 @@ class PostureCard(QWidget):
         lines.append(f'<span style="color:{mut}">A summary of the profile above, not a safety guarantee. '
                      f'Changes you have not applied yet are included.</span>')
         self.text.setText("<br>".join(lines))
-        self.setToolTip("\n".join(f"-{f.penalty}  {f.title}: {f.detail}" for f in post.findings)
-                        or "Every protection is on.")
+        # rich text so Qt wraps it to a fixed width (a plain-text tooltip ran off the window edge);
+        # the points sit at the end of each line, the sentence says what is exposed
+        rows = "".join(f"<p style='margin:0 0 5px 0'><b>{_esc(f.title)}</b> "
+                       f"<span style='color:{mut}'>(&minus;{f.penalty})</span><br>{_esc(f.detail)}</p>"
+                       for f in post.findings)
+        self.setToolTip(f"<table width='440'><tr><td>{rows}</td></tr></table>" if rows else "Every protection is on.")
 
 
 # ---------------------------------------------------------------- run history
@@ -579,6 +582,7 @@ class RunsTab(QWidget):
     what is different from the run before. Reads the logs the launcher already writes."""
 
     taint_cleared = Signal()
+    web_requested = Signal()
 
     def __init__(self, theme):
         super().__init__()
@@ -610,6 +614,12 @@ class RunsTab(QWidget):
         self.combo.setMinimumWidth(240)
         self.combo.currentIndexChanged.connect(self._combo_changed)
         head.addWidget(self.combo)
+        self.web_btn = QPushButton("Open report")
+        self.web_btn.setToolTip("Show the report of the latest run: what was flagged and why, processes, dropped files, "
+                                "modules, registry, network and scan hits. It keeps updating while a game runs (Ctrl+G).")
+        self.web_btn.setEnabled(False)
+        self.web_btn.clicked.connect(self.web_requested)
+        head.addWidget(self.web_btn)
         v.addLayout(head)
 
         # shown only while the game is tainted: flagged by an earlier run and not cleared yet
@@ -679,6 +689,7 @@ class RunsTab(QWidget):
         if g is not None and self.game is not None and g.path == self.game.path and not self._dirty:
             return
         self.game = g
+        self.web_btn.setEnabled(g is not None)
         self._live = None
         if g is None:
             self.history, self.cur = [], -1
@@ -810,19 +821,27 @@ class RunsTab(QWidget):
         if prev is None:
             if not s.findings_raw:
                 return f'<span style="color:{mut}">First recorded run, and it has no warnings or alerts.</span>'
-            return f'<span style="color:{mut}">First recorded run: all {len(new)} finding(s) below are new.</span>' + self._bullets(new, bad)
+            return (f'<span style="color:{mut}">First recorded run: all {len(new)} finding(s) below are new.</span>'
+                    + self._bullets(new, bad, s))
         if not new and not gone:
             return f'<span style="color:{ok}">Same as the run before.</span><span style="color:{mut}"> No finding appeared or went away.</span>'
         out = []
         if new:
-            out.append(f'<b style="color:{bad}">{len(new)} new</b>' + self._bullets(new, bad))
+            # red only when something new is an ALERT; a run that gained warnings only is amber
+            head = bad if any(s.level_of(m) == "ALERT" for m in new) else _hex(self.theme, "warn")
+            out.append(f'<b style="color:{head}">{len(new)} new</b>' + self._bullets(new, bad, s))
         if gone:
             out.append(f'<b style="color:{ok}">{len(gone)} gone</b>' + self._bullets(gone, mut))
         return "<br>".join(out)
 
-    @staticmethod
-    def _bullets(msgs: list[str], color: str, limit: int = 6) -> str:
-        rows = [f'<div style="color:{color}">&nbsp;&nbsp;• {_esc(m if len(m) <= 140 else m[:137] + "...")}</div>' for m in msgs[:limit]]
+    def _bullets(self, msgs: list[str], color: str, summary=None, limit: int = 6) -> str:
+        """One line per finding. With `summary` (the run they come from) a WARN is amber and only an ALERT takes
+        `color`; without it every line is `color`."""
+        warn = _hex(self.theme, "warn")
+
+        def col(m: str) -> str:
+            return warn if summary is not None and summary.level_of(m) == "WARN" else color
+        rows = [f'<div style="color:{col(m)}">&nbsp;&nbsp;• {_esc(m if len(m) <= 140 else m[:137] + "...")}</div>' for m in msgs[:limit]]
         if len(msgs) > limit:
             rows.append(f'<div>&nbsp;&nbsp;… and {len(msgs) - limit} more</div>')
         return "".join(rows)

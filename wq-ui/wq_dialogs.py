@@ -6,6 +6,7 @@ import os
 import shutil
 import signal
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Qt, Signal
@@ -26,6 +27,8 @@ ARCHIVE_TOOLS = {".zip": ("unzip", "7z", "7zz", "7za"), ".rar": ("unrar",), ".7z
 class _TypeDetector(QObject):
     """Carries the result of the type guess from its worker thread back to the dialog."""
     done = Signal(int, object, str)
+    space = Signal(int, object)              # token, core.SpacePlan: will the source fit on the drive?
+    written = Signal(int, int, bool)         # run token, bytes written so far, count was cut short
 
 
 def _note(text: str = "", status: str | None = None, hint: bool = False) -> QLabel:
@@ -124,6 +127,9 @@ class NewGameDialog(QDialog):
 
         self.note = _note("", "warn")
         v.addWidget(self.note)
+        self.space_note = _note("", "warn")      # "this will not fit", worked out in the background
+        self.space_note.hide()
+        v.addWidget(self.space_note)
         v.addWidget(_note(
             "The source is copied or unpacked into <name>/game/; the original is left alone. An .iso is "
             "unpacked, never mounted. With no source you get an empty Windows quarantine. If several start "
@@ -135,6 +141,9 @@ class NewGameDialog(QDialog):
         self.progress.setMaximumHeight(6)
         self.progress.hide()
         v.addWidget(self.progress)
+        self.status_line = _note("", hint=True)  # step, size so far and time, while a game is being added
+        self.status_line.hide()
+        v.addWidget(self.status_line)
 
         self.log = QPlainTextEdit()
         self.log.setObjectName("console")
@@ -154,6 +163,17 @@ class NewGameDialog(QDialog):
         bar.addWidget(self.btn_close)
         bar.addWidget(self.btn_create)
         v.addLayout(bar)
+
+        self.plan = None                          # core.SpacePlan for the current source
+        self._run_token = 0                       # tells this run's size readings from an old run's
+        self._t0 = 0.0
+        self._stage = ""
+        self._written, self._written_cut, self._sizing = 0, False, False
+        self._detector.space.connect(self._space_ready)
+        self._detector.written.connect(self._written_ready)
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(1000)
+        self._tick_timer.timeout.connect(self._tick)
 
         self._refresh_type_note()
         self._validate()
@@ -193,6 +213,8 @@ class NewGameDialog(QDialog):
     def _source_changed(self, *_):
         self._detect_token += 1
         self.detected_kind, self.detected_why = None, ""
+        self.plan = None
+        self.space_note.hide()
         self._detecting = bool(self.source.text().strip())
         if self._detecting:
             self._detect_timer.start()
@@ -214,8 +236,20 @@ class NewGameDialog(QDialog):
             try:
                 self._detector.done.emit(token, kind, why)
             except RuntimeError:                        # dialog closed while we were looking
+                return
+            try:                                        # counting a big folder takes a while: after the guess
+                plan = core.plan_space(src, self.qroot)
+                self._detector.space.emit(token, plan)
+            except Exception:                           # advice only; never let it break the dialog
                 pass
         threading.Thread(target=work, daemon=True).start()
+
+    def _space_ready(self, token: int, plan):
+        if token != self._detect_token:
+            return                                      # the source changed since
+        self.plan = plan
+        self.space_note.setText(plan.warning)
+        self.space_note.setVisible(bool(plan.warning))
 
     def _detected(self, token: int, kind, why: str):
         if token != self._detect_token:
@@ -261,6 +295,9 @@ class NewGameDialog(QDialog):
                            (f" (or {', '.join(tools[1:])})" if len(tools) > 1 else "") + ", which is not installed.")
         if self.name.text() == "":
             err = ""               # don't nag before the first keystroke
+        if self.note.property("status") != "warn":     # a failure message was red; ordinary notes are not
+            self.note.setProperty("status", "warn")
+            _repolish(self.note)
         self.note.setText(err)
         self.note.setVisible(bool(err))
         ok = not err and bool(self.name.text().strip())
@@ -295,6 +332,13 @@ class NewGameDialog(QDialog):
         how = "auto-detected" if self.kind.currentData() == "auto" and self.detected_kind else "chosen"
         self.log.appendPlainText(f"Type: {core.TYPE_LABEL[kind]} ({how})")
         self.log.appendPlainText(f"$ {script.name} {' '.join(repr(a) for a in args)}")
+        self._run_token += 1
+        self._t0, self._stage = time.time(), "Starting"
+        self._written, self._written_cut, self._sizing = 0, False, False
+        self.progress.setRange(0, 0)                    # busy until a size is known
+        self.status_line.setText(core.setup_progress_text(self._stage, 0))
+        self.status_line.show()
+        self._tick_timer.start()
         p = QProcess(self)
         p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         p.setWorkingDirectory(str(self.qroot))
@@ -314,16 +358,72 @@ class NewGameDialog(QDialog):
         for line in core.strip_ansi(text).replace("\r", "\n").split("\n"):
             if line.strip():
                 self.log.appendPlainText(line)
+                self._stage = core.setup_stage(line, self._stage)
+
+    def _tick(self):
+        """Once a second while a game is added: refresh the status line, and measure what has been
+        written so far (in a thread, because counting a big tree takes a moment)."""
+        if self.proc is None:
+            self._tick_timer.stop()
+            return
+        self._show_progress()
+        if self._sizing:
+            return
+        self._sizing = True
+        token, target = self._run_token, self.qroot / self.name.text() / "game"
+
+        def work():
+            try:
+                n, cut = core.dir_size(target, max_entries=400_000)
+                self._detector.written.emit(token, n, cut)
+            except Exception:
+                pass
+            finally:
+                self._sizing = False
+        threading.Thread(target=work, daemon=True).start()
+
+    _AFTER_COPY = ("Looking for the start file", "Finishing up", "Scanning with ClamAV")
+
+    def _copying(self) -> bool:
+        """The copy or unpack is under way. The scripts print nothing while it runs, so the last line they
+        printed (e.g. the one-time runtime setup) can be older than the copy itself."""
+        return self._stage not in self._AFTER_COPY and (self._stage == "Copying or unpacking" or self._written > 0)
+
+    def _written_ready(self, token: int, n: int, cut: bool):
+        if token != self._run_token or self.proc is None:
+            return
+        self._written, self._written_cut = n, cut
+        total = self.plan.need if (self.plan is not None and self.plan.exact) else 0
+        if total > 0 and self._copying():
+            if self.progress.maximum() != 1000:
+                self.progress.setRange(0, 1000)
+            self.progress.setValue(core.setup_permille(n, total))
+        elif self.progress.maximum() != 0:
+            self.progress.setRange(0, 0)                # the copy is over: the rest has no size
+        self._show_progress()
+
+    def _show_progress(self):
+        total = self.plan.need if (self.plan is not None and self.plan.exact) else 0
+        copying = self._copying()
+        stage = "Copying or unpacking" if copying else self._stage
+        self.status_line.setText(core.setup_progress_text(
+            stage, time.time() - self._t0,
+            self._written if copying else 0, total if copying else 0, self._written_cut and copying))
 
     def _error(self, err):
         if err == QProcess.ProcessError.FailedToStart:
             self.log.appendPlainText("could not start new-quarantine.sh (is it executable?)")
             self.proc = None
+            self._tick_timer.stop()
+            self.status_line.hide()
             self._set_busy(False)
 
     def _finished(self, name: str, code: int, status):
         self._read()
         self.proc = None
+        self._tick_timer.stop()
+        self.status_line.hide()
+        self.progress.setRange(0, 0)
         ok = status == QProcess.ExitStatus.NormalExit and code == 0
         # exit 0 after a cancel means it was the ClamAV scan that was cancelled: the game exists
         if getattr(self, "_cancelled", False) and not ok:
@@ -332,15 +432,21 @@ class NewGameDialog(QDialog):
             return
         if status == QProcess.ExitStatus.NormalExit and code == 0:
             self.created_name = name
-            self.log.appendPlainText(f"\n✓ Created “{name}”.")
+            took = core._fmt_secs(time.time() - self._t0) if self._t0 else ""
+            self.log.appendPlainText(f"\n✓ Created “{name}”" + (f" in {took}." if took else "."))
             self.btn_create.hide()
             self.btn_close.setText("Done")
             for w in (self.kind, self.name, self.source, self.b_file, self.b_dir):
                 w.setEnabled(False)
             self.progress.hide()
         else:
-            self.log.appendPlainText(f"\n✗ Setup failed (exit code {code}). Nothing was kept.")
-            self._set_busy(False)
+            headline, advice = core.explain_setup_failure(code, self.log.toPlainText())
+            self.log.appendPlainText(f"\n✗ {headline}\n   {advice}\n   (exit code {code}; nothing was kept)")
+            self._set_busy(False)                       # this re-validates, which rewrites the note...
+            self.note.setText(f"{headline} {advice}")   # ...so the explanation goes in afterwards
+            self.note.setProperty("status", "bad")
+            _repolish(self.note)
+            self.note.show()
 
     def _close_clicked(self):
         if self.proc is not None:
@@ -353,6 +459,7 @@ class NewGameDialog(QDialog):
             self.reject()
 
     def reject(self):                     # Esc / window close button
+        self._tick_timer.stop()
         if self.proc is not None:
             self._cancelled = True
             kill_group(self.proc)
@@ -528,3 +635,144 @@ class ExePickerDialog(QDialog):
     def chosen(self) -> str | None:
         it = self.list.currentItem()
         return it.text() if it else None
+
+
+class LutrisDialog(QDialog):
+    """Name and stub for the Lutris entry of one game. exec() is Accepted for add/update; `removed` is set when
+    the person chose Remove instead. The stub is the game's slug on lutris.net, which Lutris uses for its art.
+    Typing the name searches lutris.net (WQ_LUTRIS_SEARCH=0 turns that off) and fills the Stub list."""
+
+    def __init__(self, parent, game_name: str, gamedir: str, listed: bool, lutris_found: bool):
+        super().__init__(parent)
+        import wq_lutris
+        self._L = wq_lutris
+        saved = wq_lutris.read_registration(gamedir)
+        self.removed = False
+        self._token = 0
+        self.setWindowTitle("Add to Lutris" if not listed else "Lutris entry")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name_edit = QLineEdit(saved.get("NAME") or game_name)
+        self.name_edit.setToolTip("The name Lutris shows for this game. Typing here searches lutris.net for its stub.")
+        self.stub_combo = QComboBox()
+        self.stub_combo.setEditable(True)
+        self.stub_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.stub_edit = self.stub_combo.lineEdit()
+        self.stub_edit.setText(saved.get("STUB") or wq_lutris.slugify(game_name))
+        self.stub_combo.setToolTip("The game's slug on lutris.net: the last part of lutris.net/games/<stub>. "
+                                   "Pick a match from the list, or type it.")
+        self.stub_combo.activated.connect(self._picked)
+        form.addRow("Game name", self.name_edit)
+        form.addRow("Stub", self.stub_combo)
+        lay.addLayout(form)
+        lay.addWidget(_note("The stub tells Lutris where to get the game's cover art: it is the last part of the game's "
+                            "page on lutris.net (lutris.net/games/<stub>). Lutris starts the game through its wq launcher, "
+                            "so the sandbox still applies.", hint=True))
+        self.search_note = _note("", hint=True)
+        lay.addWidget(self.search_note)
+        self.status = _note("")
+        lay.addWidget(self.status)
+        row = QHBoxLayout()
+        self.rm_btn = QPushButton("Remove from Lutris")
+        self.rm_btn.setVisible(listed)
+        self.rm_btn.setEnabled(lutris_found)
+        self.rm_btn.clicked.connect(self._remove)
+        row.addWidget(self.rm_btn)
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.ok_btn = QPushButton("Update in Lutris" if listed else "Add to Lutris")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(self.ok_btn)
+        lay.addLayout(row)
+        self._lutris_found = lutris_found
+        self.name_edit.textChanged.connect(self._check)
+        self.stub_edit.textChanged.connect(self._check)
+        self._check()
+
+        # lutris.net search, started a moment after the name stops changing
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(450)
+        self._timer.timeout.connect(self._search)
+        self.name_edit.textChanged.connect(lambda *_: self._timer.start())
+        self._search_on = os.environ.get("WQ_LUTRIS_SEARCH", "1") != "0"
+        self._found.connect(self._on_found)
+        if self._search_on:
+            self._timer.start()
+
+    # --- lutris.net search: one request at a time, in a worker thread so the window never waits for it
+    _found = Signal(int, object, str)             # token, results (or None), reason
+
+    def _search(self):
+        name = self.name_edit.text().strip()
+        if not self._search_on or len(name) < 2:
+            return
+        self._token += 1
+        token = self._token
+        self.search_note.setText("Searching lutris.net…")
+
+        def work():
+            try:
+                res, why = self._L.search(name), ""
+            except Exception as e:                # LutrisError, or anything unexpected: never let a thread die silently
+                res, why = None, str(e)
+            try:
+                self._found.emit(token, res, why)
+            except RuntimeError:                  # the window was closed meanwhile
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_found(self, token: int, results, why: str):
+        if token == self._token:                  # an older search is ignored; a newer one is on its way
+            self._on_results(results, why)
+
+    def _on_results(self, results, why: str = ""):
+        """results: parsed matches, or None when lutris.net could not be searched (why: the reason)."""
+        if results is None:
+            self.search_note.setText(f"Could not search lutris.net ({why or 'unknown reason'}): type the stub by hand.")
+            return
+        keep = self.stub_edit.text()
+        self.stub_combo.blockSignals(True)
+        self.stub_combo.clear()
+        for r in results:
+            extra = ", ".join(x for x in (str(r["year"]) if r["year"] else "", *r["platforms"][:3]) if x)
+            self.stub_combo.addItem(f"{r['name']}" + (f" ({extra})" if extra else "") + f"  —  {r['slug']}", r["slug"])
+        self.stub_combo.setCurrentIndex(-1)
+        self.stub_combo.setEditText(keep)
+        self.stub_combo.blockSignals(False)
+        self.search_note.setText(
+            f"{len(results)} match{'es' if len(results) != 1 else ''} on lutris.net: open the Stub list to pick one."
+            if results else "No match on lutris.net for that name: try a shorter name, or type the stub by hand.")
+
+    def _picked(self, index: int):
+        slug = self.stub_combo.itemData(index)
+        if slug:
+            self.stub_edit.setText(slug)
+
+    def done(self, r):
+        self._timer.stop()
+        self._token += 1                          # a search still running is ignored
+        super().done(r)
+
+    def _check(self):
+        name, stub = self.name_edit.text().strip(), self.stub_edit.text().strip().lower()
+        msg = ""
+        if not self._lutris_found:
+            msg = "Lutris library not found (looked in ~/.local/share/lutris). Start Lutris once, then try again."
+        elif not name:
+            msg = "Enter the game's name."
+        elif not self._L.valid_stub(stub):
+            msg = "The stub can only use a-z, 0-9 and '-'."
+        self.status.setText(msg)
+        self.ok_btn.setEnabled(not msg)
+
+    def _remove(self):
+        self.removed = True
+        self.accept()
+
+    def values(self) -> tuple[str, str]:
+        return self.name_edit.text().strip(), self.stub_edit.text().strip().lower()

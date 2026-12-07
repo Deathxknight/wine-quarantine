@@ -176,6 +176,11 @@ assert c.valid_memory("8G") and c.valid_memory("512M") and c.valid_memory("1000"
 assert not any(c.valid_memory(x) for x in ("", "0", "8GB", "G", "8 G", "-8G", "8g"))
 assert c.valid_syscalls("bpf") and c.valid_syscalls("ptrace,process_vm_readv,@mount")
 assert not any(c.valid_syscalls(x) for x in ("", "bpf,", ",bpf", "bpf;reboot", "a b", "a,,b"))
+
+# BAIT_WARN: decoy group names, comma separated (the launcher ignores spaces)
+assert all(c.valid_bait_groups(x) for x in ("games", "games,browser", "games, wallet", "dev,keyring,docs,chat"))
+assert not any(c.valid_bait_groups(x) for x in ("", "nope", "games,", "games,,dev", "Games", "games;dev", "all"))
+assert "BAIT_WARN" in c.TEXT_KEYS and "BAIT_WARN" in c.TEXT_HINTS and "BAIT_WARN" in c.MANAGED_SCALARS
 print("limit validators: ok")
 
 # profile.sh is the authority: run the same corpus through it and through wq_core and demand agreement
@@ -310,8 +315,22 @@ print("game type detection ok")
 _keys = {o.key for o in c.BOOL_OPTS} | set(c.NET_BOOLS)
 for _n, _p in c.PRESETS.items():
     assert set(_p) <= _keys and all(_p[k] for k in c.PRESET_FLOOR), _n      # real keys, hard floor always on
+    assert _n == "Trusted" or all(_p[k] for k in c.SCANNER_KEYS), _n        # the scanners are on in every preset but Trusted
     assert c.preset_match(_p) == _n
 assert {o.key for o in c.BOOL_OPTS} <= set(c.PLAIN) and set(c.ADVANCED_KEYS) <= _keys
+# Trusted: Windows = Balanced, Linux = Strict + GPU + writable game folder; no Xephyr and no scanning at all (pre-launch check, ClamAV, YARA, capa; so no end-of-run scan either), for both
+tw, tn = c.preset_for("Trusted", "wine"), c.preset_for("Trusted", "native")
+_scan = {k: False for k in c.SCANNER_KEYS}
+assert set(c.SCANNER_KEYS) == {"PRESCAN", "CLAM_SCAN", "YARA_SCAN", "CAPA_SCAN"} and set(c.TRUSTED_SCANNERS_OFF) == set(c.SCANNER_KEYS)
+assert tw == {**c.PRESETS["Balanced"], "FJ_XEPHYR": False, **_scan}
+assert tn == {**c.PRESETS["Strict"], "FJ_XEPHYR": False, "FJ_NO_GPU": False, "FJ_GAME_RO": False, **_scan}
+assert not any(tw[k] or tn[k] for k in c.SCANNER_KEYS)       # every scan is off in both...
+assert tw["MONITOR_KILL"] and tn["MONITOR_KILL"]              # ...and the run monitor's kill switch stays on
+assert c.preset_for("Balanced", "native") is c.PRESETS["Balanced"] and c.preset_for("Nope") is None
+assert all(tw[k] and tn[k] for k in c.PRESET_FLOOR)          # the floor holds in both
+assert c.preset_match(tw, "wine") == "Trusted" and c.preset_match(tn, "native") == "Trusted"
+assert c.preset_match(tn, "wine") == "Custom" and c.preset_match(tw, "native") == "Custom"   # the other kind's set is not Trusted here
+assert c.preset_match(tw) == "Trusted" and c.preset_match(tn) == "Trusted"                   # mixed selection: either set
 assert c.preset_match({**c.PRESETS["Strict"], "FJ_NOSOUND": False}) == "Custom"
 assert c.preset_match({**c.PRESETS["Strict"], "FJ_NOSOUND": None}) == "Custom"   # games disagree
 assert c.is_relaxed("FJ_NOSOUND", False) and not c.is_relaxed("FJ_NOSOUND", True) and c.is_relaxed("FJ_NET", True)

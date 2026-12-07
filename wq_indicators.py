@@ -2,9 +2,13 @@
 """Static malware indicators for wq-prescan.py. Standard library only, nothing is executed."""
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 CHUNK = 4 << 20
 OVERLAP = 1024
@@ -343,3 +347,108 @@ def pe_structure_flags(sections, entry_rva: int, imports: set, dotnet: bool, siz
                             "getmodulehandlew"}:
         out["pe_thin_imports"] = "only %d imported function(s), all for loading more code" % len(imports)
     return out
+
+
+# -- scanning many files, spread over a few worker processes ---------------------------------------------
+# The string scan is pure CPU in one Python thread (about 150 markers over every byte read, the GIL stays held), so
+# on its own it used one core however many the machine had. scan_many() hands the files to a few child processes
+# over plain pipes (the same way wq-prescan.py runs capa: no semaphores or shared memory, so it works inside the
+# helper jail). Anything that goes wrong in a child, a crash, bad output or the time limit, is redone in this
+# process, so the result is the same as the old one-file-after-another loop, only sooner.
+PARALLEL_MIN_BYTES = 24 << 20      # less than this to read in all: starting children costs more than it saves
+
+
+def scan_workers() -> int:
+    """PRESCAN_STRINGS_WORKERS = a number (1 = the old serial loop), or auto (default): half the cores, at most 6."""
+    v = os.environ.get("PRESCAN_STRINGS_WORKERS", "auto").strip()
+    if v.isdigit() and int(v) >= 1:
+        return min(int(v), 16)
+    try:
+        n = (os.cpu_count() or 2) // 2
+    except (OSError, ValueError):
+        n = 1
+    return max(1, min(n, 6))
+
+
+def _job_bytes(size: int) -> int:
+    return min(size, PER_FILE_MAX) if size > 0 else 0
+
+
+def _scan_serial(jobs, idxs, results, deadline, budgets=None):
+    for i in idxs:
+        path, size, emb = jobs[i]
+        if budgets is not None:
+            _budget["left"] = budgets[i]
+        results[i] = scan_file(path, size, deadline, emb)
+
+
+def _run_child(batch, deadline):
+    """One child: batch = [(index, path, size, want_embedded, budget)]. {index: (found, embedded)}; {} on any failure."""
+    timeout = None if deadline is None else max(5.0, deadline - time.monotonic() + 10.0)
+    try:
+        proc = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "--scan-worker"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    try:
+        out, _ = proc.communicate(json.dumps({"deadline": deadline, "jobs": batch}).encode(), timeout=timeout)
+        if proc.returncode != 0:
+            return {}
+        return {int(i): ({str(c): list(f) for c, f in found.items()}, int(emb)) for i, found, emb in json.loads(out)}
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return {}
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return {}
+
+
+def scan_many(jobs, workers=1, deadline=None):
+    """jobs = [(path, size, want_embedded)] -> [(found, embedded)] in the same order, exactly what scan_file gives
+    one by one. The read budget (TOTAL_MAX) is handed out in order, as the serial loop would, so which files are
+    read does not depend on how many children there are."""
+    results = [None] * len(jobs)
+    total = sum(_job_bytes(sz) for _p, sz, _e in jobs)
+    if workers <= 1 or len(jobs) < 2 or total < PARALLEL_MIN_BYTES:
+        _scan_serial(jobs, range(len(jobs)), results, deadline)
+        return results
+    left, budgets = _budget["left"], []
+    for _p, sz, _e in jobs:
+        budgets.append(max(left, 0))
+        left -= _job_bytes(sz)
+    workers = min(workers, len(jobs))
+    loads, batches = [0] * workers, [[] for _ in range(workers)]
+    for i in sorted(range(len(jobs)), key=lambda k: -_job_bytes(jobs[k][1])):     # biggest first, to the idlest child
+        w = loads.index(min(loads))
+        loads[w] += _job_bytes(jobs[i][1]) + 1
+        batches[w].append((i, jobs[i][0], jobs[i][1], bool(jobs[i][2]), budgets[i]))
+    batches = [b for b in batches if b]
+    with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+        for got in pool.map(lambda b: _run_child(b, deadline), batches):
+            for i, r in got.items():
+                if 0 <= i < len(results):
+                    results[i] = r
+    redo = [i for i, r in enumerate(results) if r is None]
+    _scan_serial(jobs, redo, results, deadline, budgets)       # a child that failed: its files are read here
+    _budget["left"] = max(left, 0)
+    return results
+
+
+def _worker_main() -> int:
+    req = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+    out = []
+    for i, path, size, emb, budget in req["jobs"]:
+        _budget["left"] = budget
+        found, embedded = scan_file(path, size, req.get("deadline"), emb)
+        out.append([i, {c: list(f) for c, f in found.items()}, embedded])
+    sys.stdout.write(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__" and "--scan-worker" in sys.argv[1:]:
+    sys.exit(_worker_main())

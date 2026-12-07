@@ -16,6 +16,54 @@ if [ ! -x "$LUTRIS_UMU" ]; then
   exit 1
 fi
 
+# FJ_UMU_RO: the umu data folder is read-only for the game run. umu's offline check (no network in the
+# sandbox) rewrites "<runtime>/.installed.ok" on every start, which fails with "Read-only file system".
+# When the folder is not writable, start umu through a small shim that turns that one marker write into a
+# no-op; everything else in umu runs unchanged and the folder stays read-only. If umu changes and the
+# names are not found, the shim does nothing and umu starts as before.
+UMU_CMD=(python3 "$LUTRIS_UMU")
+# (QVERIFY_UMU_RO=1 is exported by the launcher when FJ_UMU_RO is on; the -w test is the fallback)
+if [ "${QVERIFY_UMU_RO:-0}" = 1 ] || { [ -n "${XDG_DATA_HOME:-}" ] && [ -d "$XDG_DATA_HOME/umu" ] && [ ! -w "$XDG_DATA_HOME/umu" ]; }; then
+  UMU_RO_SHIM='import sys
+sys.argv = sys.argv[1:]
+try:
+    import umu.umu_util as _u, umu.umu_run as _r
+    _noop = lambda *a, **k: None
+    for _m in (_u, _r):
+        if hasattr(_m, "write_install_marker"):
+            _m.write_install_marker = _noop
+except Exception as _e:
+    print("[umu-ro-shim] not applied:", _e, file=sys.stderr)
+from umu.__main__ import main
+sys.exit(main())'
+  UMU_CMD=(python3 -c "$UMU_RO_SHIM" "$LUTRIS_UMU")
+  echo "[umu-ro-shim] umu data is read-only: umu's install-marker write is skipped"
+  UMU_QUIET_PV=1
+fi
+
+# With the umu data read-only, pressure-vessel cannot hard-link its runtime copy (files/ and var/ are separate
+# mounts) and prints three warnings for every one of the thousands of files it copies instead. The copy is
+# expected and is what keeps the read-only runtime safe (a hard link would share the file with the original),
+# so show one summary line and hide the repeats. Everything else on stderr passes through unchanged, and
+# umu's exit code is kept (exec). WQ_PV_QUIET=0 shows the raw output.
+UMU_QUIET_PV="${UMU_QUIET_PV:-0}"
+[ "${WQ_PV_QUIET:-1}" = 0 ] && UMU_QUIET_PV=0
+command -v awk >/dev/null 2>&1 || UMU_QUIET_PV=0
+run_umu() {
+  if [ "$UMU_QUIET_PV" = 1 ]; then
+    exec "${UMU_CMD[@]}" "$@" 2> >(awk '
+      /Unable to create hard link|Falling back to copying|same fully-featured Linux filesystem/ {
+        if (!n++) print "[umu] runtime is copied for this launch (no hard links across the read-only umu data); repeated warnings hidden" > "/dev/stderr"
+        next }
+      { print > "/dev/stderr"; fflush("/dev/stderr") }')
+  fi
+  exec "${UMU_CMD[@]}" "$@"
+}
+
+# Trial switch: WQ_PV_NOCOPY=1 asks pressure-vessel not to make a per-launch copy of the runtime.
+# Not tested against every runtime; if the game then fails to start, leave it off.
+[ "${WQ_PV_NOCOPY:-0}" = 1 ] && export PRESSURE_VESSEL_COPY_RUNTIME=0
+
 # Skip the Steam Runtime (pressure-vessel); it doesn't work under firejail.
 # Proton runs directly against the host libraries, inside the sandbox.
 export UMU_NO_RUNTIME=1
@@ -46,6 +94,25 @@ if [ "${WQ_DEBUG_DISPLAY:-0}" = 1 ]; then
   echo "[display] Proton log will be written to $(cd "$PWD/.." && pwd)/steam-*.log"
 fi
 
+# WQ_WINE_CMD=1 (wq-ui's "CMD" button): EXE_REL is Wine's cmd.exe from the prefix and the user wants an interactive
+# prompt in the terminal that started the launcher, not a window. The launcher gives the game /dev/null and a log
+# pipe (a background job has no stdin), so stdio is re-attached to the terminal here, the same way wq-ui/shell.sh
+# does for a native shell. No virtual desktop: a console program needs no display. The prompt starts in game/.
+if [ "${WQ_WINE_CMD:-0}" = 1 ]; then
+  # the folder is resolved, the file name is not: Proton's cmd.exe is a symlink and should run as the prefix's own
+  CMD_EXE="$(cd "$(dirname "$EXE_REL")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename "$EXE_REL")")"
+  if [ -z "$CMD_EXE" ] || [ ! -f "$CMD_EXE" ]; then
+    echo "[cmd] cmd.exe not found ($EXE_REL)" >&2; exit 1
+  fi
+  if [ ! -r /dev/tty ] || ! : </dev/tty 2>/dev/null; then
+    echo "[cmd] no terminal to attach to (start the launcher from a terminal emulator)" >&2; exit 1
+  fi
+  exec </dev/tty >/dev/tty 2>&1
+  [ -n "${GAMEDIR:-}" ] && [ -d "$GAMEDIR/game" ] && cd "$GAMEDIR/game"
+  echo "wq: Wine cmd.exe inside the sandbox. cwd=$PWD  prefix=${WINEPREFIX:-?}  (type exit to leave)"
+  run_umu "$CMD_EXE"
+fi
+
 # Under the private X server (Xephyr) the game runs in a Wine virtual desktop the size of the Xephyr
 # screen: Xephyr gives Wine no usable monitor, and a Windows game's SDL3 then dies with
 # "SDL_Init failed: No displays available". profile.sh passes the Xephyr size as WQ_XEPHYR_SIZE.
@@ -59,9 +126,9 @@ if [[ "$WQ_WINE_DESKTOP" =~ ^[0-9]{3,5}x[0-9]{3,5}$ ]]; then
   EXPLORER_EXE="${WINEPREFIX:-}/drive_c/windows/system32/explorer.exe"
   if [ -n "${WINEPREFIX:-}" ] && [ -f "$EXPLORER_EXE" ]; then
     echo "[display] running inside a Wine virtual desktop ($WQ_WINE_DESKTOP)"
-    exec python3 "$LUTRIS_UMU" "$EXPLORER_EXE" "/desktop=wq,$WQ_WINE_DESKTOP" "$EXE_REL"
+    run_umu "$EXPLORER_EXE" "/desktop=wq,$WQ_WINE_DESKTOP" "$EXE_REL"
   fi
   echo "[display] explorer.exe not found in the prefix - starting without a virtual desktop"
 fi
 
-exec python3 "$LUTRIS_UMU" "$EXE_REL"
+run_umu "$EXE_REL"

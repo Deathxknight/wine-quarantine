@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import shlex
 import time
 from pathlib import Path
 
@@ -25,28 +26,33 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QGuiApplic
                            QFontDatabase, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF,
                            QFont, QSyntaxHighlighter, QTextCharFormat)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QAbstractScrollArea, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
     QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wq_core as core  # noqa: E402
+import wq_lutris  # noqa: E402
 import wq_debug  # noqa: E402
 import wq_dialogs  # noqa: E402
 import wq_posture  # noqa: E402
 import wq_runlog as runlog  # noqa: E402
 import wq_visuals  # noqa: E402
+import wq_probe  # noqa: E402
+import wq_join  # noqa: E402
 import wq_sandboxtest  # noqa: E402
 import wq_relax_dialog  # noqa: E402
 import wq_notify  # noqa: E402
 import wq_themes  # noqa: E402
 import wq_fonts  # noqa: E402
+import wq_gamelist  # noqa: E402
 import wq_xray  # noqa: E402
 import wq_entropy_tab  # noqa: E402
 import wq_findings_tab  # noqa: E402
+import wq_reportview  # noqa: E402
 
 APP_NAME = "wq-ui"
 DESKTOP_ID = "wine-quarantine"     # app id on Wayland / WM_CLASS on X11: must match wine-quarantine.desktop
@@ -70,9 +76,12 @@ class Settings:
                 # remembered between sessions (written on close)
                 "geometry": "", "splitter": [], "tab": 0, "last_games": [],
                 "notify": True, "notify_clean": False, "notify_unfocused_only": True,   # desktop notifications
+                "report_on_alert": False,                         # open the Report tab when a run you are looking at ends with an alert
+                "sort_col": 0, "sort_desc": False,    # game list sort, set by clicking a column header
                 "hidden_cols": [4],     # Display is off by default; right-click the list header to change
                 "xray_auto": True, "xray_access": True,           # X-Ray tab checkboxes
-                "xray_power": None, "xray_cap": 100}               # X-Ray tile sizing (power None: migrate old "xray_boost")
+                "xray_power": None, "xray_cap": 100,
+                "report_hide_games": True}                        # Report tab: hide the game list so the report gets the window               # X-Ray tile sizing (power None: migrate old "xray_boost")
 
     def __init__(self):
         self.data = dict(self.DEFAULTS)
@@ -555,6 +564,11 @@ class SettingsDialog(QDialog):
         b2 = QPushButton("Browse…")
         b2.clicked.connect(self._browse_css)
         form.addRow("CSS file", self._row(self.css, b2))
+        def _css_deps(on):
+            for w in (self.css, b2):
+                w.setEnabled(bool(on))
+        self.css_on.toggled.connect(_css_deps)
+        _css_deps(self.css_on.isChecked())
         form.addRow("", label("{mode} in the path becomes “light” or “dark” (the theme's base), e.g. "
                               "~/.config/wq-ui/matugen-{mode}.css. Lets matugen write one file per mode.",
                               name="hint"))
@@ -597,6 +611,14 @@ class SettingsDialog(QDialog):
         self.notify_clean = QCheckBox("Also tell me when a run ends clean")
         self.notify_clean.setChecked(bool(s.get("notify_clean", False)))
         form.addRow("", self.notify_clean)
+        self.report_on_alert = QCheckBox("Open the Report tab when the selected game's run ends with an alert")
+        self.report_on_alert.setChecked(bool(s.get("report_on_alert", False)))
+        form.addRow("After a run", self.report_on_alert)
+        def _notify_deps(on):
+            for w in (self.notify_bg, self.notify_clean):
+                w.setEnabled(bool(on))
+        self.notify_on.toggled.connect(_notify_deps)
+        _notify_deps(self.notify_on.isChecked())
         test = QPushButton("Send test notification")
         self._notifier = wq_notify.Notifier()
         test.clicked.connect(lambda: self._test_notify(test))
@@ -718,7 +740,7 @@ class SettingsDialog(QDialog):
         return {"qroot": self.root.text().strip(), "theme": self.theme.currentData(),
                 "css_enabled": self.css_on.isChecked(), "css_path": self.css.text().strip(),
                 "notify": self.notify_on.isChecked(), "notify_unfocused_only": self.notify_bg.isChecked(),
-                "notify_clean": self.notify_clean.isChecked(),
+                "notify_clean": self.notify_clean.isChecked(), "report_on_alert": self.report_on_alert.isChecked(),
                 **self._font_values()}
 
 
@@ -845,6 +867,89 @@ class _ClickOpensCombo(QObject):
         return False
 
 
+class _SortItem(QTreeWidgetItem):
+    """A game row that sorts by a hidden key (set in refresh_rows) instead of its text, so Last run
+    orders by time rather than alphabetically and Network by how open it is. Ties fall back to the name."""
+
+    def __lt__(self, other):
+        tw = self.treeWidget()
+        col = tw.sortColumn() if tw is not None else 0
+        a = self.data(col, Qt.ItemDataRole.UserRole + 2)
+        b = other.data(col, Qt.ItemDataRole.UserRole + 2)
+        if a is None or b is None or type(a) is not type(b):
+            a, b = self.text(col).lower(), other.text(col).lower()
+        if a == b:
+            return self.text(0).lower() < other.text(0).lower()
+        return a < b
+
+
+class _WheelGuard(QObject):
+    """Mouse wheel over a drop-down, number box or slider that you have not clicked into must scroll the page,
+    not change the setting (it used to, mostly in the Protection tab while scrolling past a combo box). The
+    wheel event goes to the enclosing scroll area instead. Once the control has keyboard focus (you clicked it)
+    the wheel works on it as usual.
+
+    Installed on each such control (guard_wheel), not on the QApplication: a Python filter on every event of the
+    application crashed PySide6 at start-up. WQ_NO_WHEEL_GUARD=1 turns this off."""
+    _TYPES = (QComboBox, QAbstractSpinBox, QSlider)
+    SETTLE_S = 0.9          # after the page was scrolled by the wheel, the wheel keeps scrolling it for this long
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._last_scroll = 0.0
+
+    def _control(self, obj):
+        w = obj
+        while w is not None and not isinstance(w, self._TYPES):      # the line edit inside an editable combo
+            w = w.parentWidget()
+        return w
+
+    def eventFilter(self, obj, ev):  # noqa: N802  (Qt override)
+        t = ev.type()
+        if t == QEvent.Type.Leave:
+            # a control you clicked keeps keyboard focus; without this the wheel would change it later, whenever
+            # the pointer happens to rest on it again. The pointer leaving ends the "wheel changes me" state.
+            w = self._control(obj)
+            if w is not None and w.hasFocus() and not (isinstance(w, QComboBox) and w.view().isVisible()):
+                w.clearFocus()
+            return False
+        if t != QEvent.Type.Wheel:
+            return False
+        w = self._control(obj)
+        if w is None:
+            return False
+        now = time.monotonic()
+        # the wheel changes the control only when you clicked into it (focus), the pointer is on it, and the page
+        # was not being scrolled a moment ago (a scroll that ends with the pointer over a control used to turn
+        # into changes: the last wheel ticks / kinetic scrolling landed on the control that had stopped under it)
+        focused = w.hasFocus() or any(c.hasFocus() for c in w.findChildren(QWidget))
+        if focused and now - self._last_scroll > self.SETTLE_S:
+            return False
+        a = w.parentWidget()
+        while a is not None and not isinstance(a, QAbstractScrollArea):
+            a = a.parentWidget()
+        if a is not None:
+            self._last_scroll = now
+            QApplication.sendEvent(a.viewport(), ev)                 # scroll the page
+        ev.accept()
+        return True
+
+
+def guard_wheel(root: QWidget, guard: _WheelGuard) -> None:
+    """Install the wheel guard on every combo / spin box / slider under root that does not have it yet
+    (also on the line edit inside an editable combo or spin box). Safe to call again: it skips marked ones."""
+    if os.environ.get("WQ_NO_WHEEL_GUARD") == "1":
+        return
+    for kind in _WheelGuard._TYPES:
+        for w in root.findChildren(kind):
+            if w.property("wqWheel"):
+                continue
+            w.setProperty("wqWheel", True)
+            w.installEventFilter(guard)
+            for le in w.findChildren(QLineEdit):
+                le.installEventFilter(guard)
+
+
 class _KeepSelection(QObject):
     """Clicking empty space in the game list (or Ctrl-clicking the only selected game) would
     clear the selection, which greys out every tab. Swallow those clicks instead."""
@@ -891,6 +996,8 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._busy = False
         self._alert_sig: tuple | None = None
+        self._tab_game_stale: set[str] = set()            # tabs that still hold an older selection (filled when opened)
+        self._filter_hid = False                          # some row is hidden by the filter box
         self.notifier = wq_notify.Notifier()
         self.watch = wq_notify.AlertWatch()               # new alerts of running games -> notify-send
 
@@ -902,6 +1009,8 @@ class MainWindow(QMainWindow):
         self.hook_edits: dict[str, QLineEdit] = {}
         self.icon_targets: list[tuple[str, object]] = []
         self._col0_sized = False
+        self.game_icons = wq_gamelist.IconStore(CACHE_DIR, self)      # the icon each game ships with, found in the background
+        self.game_icons.ready.connect(self._on_game_icon)
 
         self._build_ui()
         theme.changed.connect(self.on_theme_changed)
@@ -940,6 +1049,9 @@ class MainWindow(QMainWindow):
         self.act_hook_post.triggered.connect(lambda: self.choose_hook("FJ_HOOK_POST"))
         self.act_dev = QAction("Hide a /dev device…", self)
         self.act_dev.triggered.connect(self.add_device)
+        self.act_lutris = QAction("Add to Lutris…", self)
+        self.act_lutris.setToolTip("Show this game in Lutris (name and art stub). It launches through wq, so the sandbox still applies.")
+        self.act_lutris.triggered.connect(self.add_to_lutris)
         self.act_remove = QAction("Remove", self)
         self.act_remove.setToolTip("Move the selected game to the Trash")
         self.act_remove.triggered.connect(self.remove_game)
@@ -955,12 +1067,11 @@ class MainWindow(QMainWindow):
         sub.addAction(self.act_hook_pre)
         sub.addAction(self.act_hook_post)
         add_menu.addAction(self.act_dev)
-        add_menu.addSeparator()
-        add_menu.addAction(self.act_folder)
         self.add_menu_scripts = sub
         self.add_btn = QToolButton()
         self.add_btn.setText("Add")
-        self.add_btn.setToolTip("New game, launch script or hidden /dev device")
+        self.add_btn.setToolTip("New game, or for the selected game: setup file, executable, launch scripts, "
+                                "hidden /dev device")
         self.add_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.add_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.add_btn.setMenu(add_menu)
@@ -979,11 +1090,28 @@ class MainWindow(QMainWindow):
         self.act_test.setShortcut(QKeySequence("Ctrl+T"))
         self.act_test.setToolTip("Run a probe inside the sandbox with the selected game's profile and show what gets through (Ctrl+T)")
         self.act_test.triggered.connect(self.test_sandbox)
+        self.act_shell = QAction("Shell", self)
+        self.act_shell.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        self.act_shell.setToolTip("Game stopped: an OFFLINE audit shell, a fresh sandbox with the selected game's profile "
+                                  "(a throwaway folder, not the game's own files) to inspect the environment. Game running: a LIVE "
+                                  "shell inside its running sandbox. The terminal says which one it is (Ctrl+Shift+T)")
+        self.act_shell.triggered.connect(self.open_sandbox_shell)
+        self.act_cmd = QAction("CMD", self)
+        self.act_cmd.setShortcut(QKeySequence("Ctrl+Shift+M"))
+        self.act_cmd.setToolTip("Wine games. Game stopped: an OFFLINE audit CMD, Wine's cmd.exe in a fresh sandbox with this "
+                                "game's prefix and profile, monitored like a launch. Game running: a LIVE CMD inside its running "
+                                "sandbox. The terminal says which one it is (Ctrl+Shift+M)")
+        self.act_cmd.triggered.connect(self.open_wine_cmd)
         self.act_relax = QAction("Relax…", self)
         self.act_relax.setShortcut(QKeySequence("Ctrl+R"))
         self.act_relax.setToolTip("Launch the selected game and, each time it exits right away, switch off the next "
                                   "restriction and try again until it stays up (Ctrl+R)")
         self.act_relax.triggered.connect(self.relax_selected)
+        self.act_web = QAction("Report", self)
+        self.act_web.setShortcut(QKeySequence("Ctrl+G"))
+        self.act_web.setToolTip("Show the report of the selected game's latest run: what was flagged and why, processes, files, "
+                                "registry, network and scan hits (Ctrl+G)")
+        self.act_web.triggered.connect(self.open_run_web)
         act_rescan = QAction("Rescan", self)
         act_rescan.setShortcut(QKeySequence("F5"))
         act_rescan.setToolTip("Rescan games (F5)")
@@ -992,8 +1120,14 @@ class MainWindow(QMainWindow):
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_settings.setToolTip("Settings (Ctrl+,)")
         act_settings.triggered.connect(self.open_settings)
-        for a in (self.act_launch, self.act_stop, self.act_test, self.act_relax):
+        for a in (self.act_launch, self.act_stop, self.act_test):
             tb.addAction(a)
+        # Shell lives in the Protection tab (next to Relax); the action stays for its shortcut and the context menu
+        self.addAction(self.act_shell)
+        self.addAction(self.act_cmd)
+        # Relax lives in the Protection tab and the report button in the Runs tab; the actions stay for their shortcuts
+        self.addAction(self.act_relax)
+        self.addAction(self.act_web)
         tb.addSeparator()
         tb.addAction(act_rescan)
         tb.addSeparator()
@@ -1022,7 +1156,7 @@ class MainWindow(QMainWindow):
         root.addWidget(split, 1)
 
         # left: game list
-        left = QWidget()
+        left = self.games_pane = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 8, 0)
         self.filter = QLineEdit()
@@ -1040,7 +1174,8 @@ class MainWindow(QMainWindow):
         self.tree.setColumnCount(len(self.COLS))
         self.tree.setHeaderLabels(self.COLS)
         self.tree.setRootIsDecorated(False)
-        self.tree.setIconSize(QSize(20, 20))          # the shield ring next to each game's name
+        self.tree.setIconSize(QSize(wq_gamelist.ICON, wq_gamelist.ICON))   # the game's own icon, shield ring as a badge
+        self.tree.setItemDelegate(wq_gamelist.RowDelegate(self.tree))      # roomier rows
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setUniformRowHeights(True)
         # exe column stretches, game name gets its own width (set in populate()).
@@ -1059,6 +1194,11 @@ class MainWindow(QMainWindow):
                 self.tree.setColumnHidden(i, True)
         hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self.header_menu)
+        sc, so = self.settings.data.get("sort_col", 0), self.settings.data.get("sort_desc", False)
+        hdr.setSortIndicator(sc if isinstance(sc, int) and 0 <= sc < len(self.COLS) else 0,
+                             Qt.SortOrder.DescendingOrder if so is True else Qt.SortOrder.AscendingOrder)
+        hdr.setSortIndicatorShown(True)
+        hdr.setSectionsClickable(True)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree.viewport().installEventFilter(_KeepSelection(self.tree))
@@ -1067,11 +1207,17 @@ class MainWindow(QMainWindow):
         self.tree.itemSelectionChanged.connect(self.on_selection_changed)
         self.tree.itemSelectionChanged.connect(self.apply_filter)
         self.tree.itemDoubleClicked.connect(lambda *_: self.launch_selected())
+        self.act_rename = QAction("Rename…", self)
+        self.act_rename.setShortcut(QKeySequence("F2"))
+        self.act_rename.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)   # F2 with the game list focused
+        self.act_rename.setToolTip("Change the name the list shows. The game's folder is not touched.")
+        self.act_rename.triggered.connect(self.rename_game)
+        self.tree.addAction(self.act_rename)
         lv.addWidget(self.tree, 1)
         self.empty_hint = label("No games yet. Use Add > New game… (Ctrl+N) to quarantine your first one.",
                                 "muted", "hint")
         lv.addWidget(self.empty_hint)
-        lv.addWidget(label("Ctrl/Shift-click selects several games · double-click launches", name="hint"))
+        lv.addWidget(label("Ctrl/Shift-click selects several games · double-click launches · click a column to sort", name="hint"))
         split.addWidget(left)
 
         # right: tabs + apply bar
@@ -1090,11 +1236,20 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.xray_tab, "X-Ray")
         self.runs_tab = wq_visuals.RunsTab(self.theme)
         self.runs_tab.taint_cleared.connect(self._on_taint_cleared)
+        self.runs_tab.web_requested.connect(self.open_run_web)
         self.tabs.addTab(self.runs_tab, "Runs")
-        self.entropy_tab = wq_entropy_tab.EntropyTab(self.theme)   # last, so Ctrl+1..6 keep their meaning
+        self.entropy_tab = wq_entropy_tab.EntropyTab(self.theme)   # after the original tabs, so their Ctrl+number shortcuts keep their meaning
         self.tabs.addTab(self.entropy_tab, "Entropy")
         self.findings_tab = wq_findings_tab.FindingsTab(self.theme, self.qroot)   # what YARA/capa/ClamAV/pre-launch found
         self.tabs.addTab(self.findings_tab, "Findings")
+        self.report_tab = wq_reportview.ReportTab()            # the run report, in the window (falls back to the browser)
+        self.report_tab.set_games_hidden(bool(self.settings.data.get("report_hide_games", True)))
+        self.report_tab.games_toggled.connect(self._on_report_games_toggled)
+        self.report_tab.run_chosen.connect(lambda name: self.open_run_web(auto=True, log=name))
+        self.report_tab.logs_requested.connect(self.open_logs_folder)
+        self._report_game, self._report_sig, self._report_for = None, None, None
+        self.tabs.addTab(self.report_tab, "Report")
+        self._report_theme()
         for i in range(self.tabs.count()):
             a = QAction(self)
             a.setShortcut(QKeySequence(f"Ctrl+{i + 1}"))
@@ -1119,8 +1274,11 @@ class MainWindow(QMainWindow):
         for b in (self.btn_reset, self.btn_save_defaults, self.btn_apply):
             bar.addWidget(b)
         rv.addWidget(self.apply_bar)
-        # Apply / Reset / Save only mean something for the profile tabs, not for the log view
-        self.tabs.currentChanged.connect(lambda i: self.apply_bar.setVisible(self.tabs.widget(i) not in (self.monitor_tab, self.xray_tab, self.runs_tab)))
+        # Apply / Reset / Save only mean something for the profile tabs (Protection, Paths, Network), not for the
+        # log and analysis views
+        self.tabs.currentChanged.connect(lambda i: self.apply_bar.setVisible(
+            self.tabs.widget(i) not in (self.monitor_tab, self.xray_tab, self.runs_tab, self.entropy_tab,
+                                        self.findings_tab, self.report_tab)))
         split.addWidget(right)
         split.setStretchFactor(0, 5)
         split.setStretchFactor(1, 6)
@@ -1131,7 +1289,15 @@ class MainWindow(QMainWindow):
         split.setHandleWidth(6)
         split.setSizes([680, 600])
 
-        self.statusBar().addWidget(QLabel(self._tool_status()))
+        self.tools_label = QLabel("")
+        self.statusBar().addWidget(self.tools_label)
+        self._update_tool_status()
+        self.btn_view_report = QPushButton("View report")           # appears when a run ends with something to look at
+        self.btn_view_report.setFlat(True)
+        self.btn_view_report.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_view_report.clicked.connect(self._view_finished_report)
+        self.btn_view_report.hide()
+        self.statusBar().addPermanentWidget(self.btn_view_report)
         self.summary = QLabel("")
         self.statusBar().addPermanentWidget(self.summary)
         self.refresh_icons()
@@ -1141,9 +1307,29 @@ class MainWindow(QMainWindow):
         for name, target in self.icon_targets:
             target.setIcon(make_toolbar_icon(name, normal, dis))
 
+    def _missing_tools(self) -> list[str]:
+        """Programs the app uses that are not installed, by the name the install script uses. Only what is missing."""
+        def have(name: str, override: str = "") -> bool:
+            o = os.environ.get(override, "") if override else ""
+            return bool(shutil.which(o) if o else shutil.which(name))
+        out = [n for n, ok in (("firejail", have("firejail")),
+                               ("inotify-tools", have("inotifywait")),
+                               ("yara", have("yara", "YARA_BIN") and have("yarac", "YARAC_BIN")),
+                               ("capa", have("capa", "PRESCAN_CAPA_BIN")),
+                               ("Xephyr", have("Xephyr"))) if not ok]
+        if not wq_reportview.AVAILABLE:
+            out.append("QtWebEngine")
+        return out
+
     def _tool_status(self) -> str:
-        missing = [t for t in ("firejail", "inotifywait", "Xephyr") if not shutil.which(t)]
-        return ("Missing tools: " + ", ".join(missing)) if missing else "firejail, inotify-tools, Xephyr found"
+        missing = self._missing_tools()
+        return ("Missing: " + ", ".join(missing)) if missing else ""
+
+    def _update_tool_status(self) -> None:
+        txt = self._tool_status()
+        self.tools_label.setText(txt)
+        self.tools_label.setVisible(bool(txt))
+        self.tools_label.setToolTip("Run install.sh again to install what is missing." if txt else "")
 
     # ---- protection tab
     def _build_protection_tab(self) -> QWidget:
@@ -1173,6 +1359,21 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _=False, n=name: self._apply_preset(n))
             prow.addWidget(b)
         prow.addStretch(1)
+        self.relax_btn = QPushButton("Relax…")
+        self.relax_btn.setToolTip(self.act_relax.toolTip())
+        self.relax_btn.setEnabled(False)
+        self.relax_btn.clicked.connect(self.relax_selected)
+        prow.addWidget(self.relax_btn)
+        self.shell_btn = QPushButton("Shell")
+        self.shell_btn.setToolTip(self.act_shell.toolTip())
+        self.shell_btn.setEnabled(False)
+        self.shell_btn.clicked.connect(self.open_sandbox_shell)
+        prow.addWidget(self.shell_btn)
+        self.cmd_btn = QPushButton("CMD")
+        self.cmd_btn.setToolTip(self.act_cmd.toolTip())
+        self.cmd_btn.setEnabled(False)
+        self.cmd_btn.clicked.connect(self.open_wine_cmd)
+        prow.addWidget(self.cmd_btn)
         v.addLayout(prow)
         self.preset_note = label("", name="hint")
         v.addWidget(self.preset_note)
@@ -1199,7 +1400,15 @@ class MainWindow(QMainWindow):
         iso = [o for o in core.BOOL_OPTS if o.group == "isolation"]
         group("Isolation", [o for o in iso if o.key not in core.ADVANCED_KEYS], open_=True)
         gl_dev = group("Devices", [o for o in core.BOOL_OPTS if o.group == "devices"])
-        group("Monitoring", [o for o in core.BOOL_OPTS if o.group == "monitoring"])
+        gl_mon = group("Monitoring", [o for o in core.BOOL_OPTS if o.group == "monitoring"])
+        self._text_row(
+            gl_mon, "BAIT_WARN", "Decoy groups that only warn",
+            "Groups of decoy files whose first touch is a warning instead of stopping the sandbox. Meant for a game "
+            "or launcher that really does look at, say, Steam or Epic files. Deleting a decoy is always an ALERT.\n\n"
+            "Groups: browser, wallet, chat, games (Steam, Epic, Minecraft), dev (SSH, cloud, git), keyring, docs. "
+            "Separate several with commas.",
+            [("None: every group stops the sandbox", ""), ("Game launchers (Steam, Epic, Minecraft)", "games"),
+             ("Game launchers and browsers", "games,browser")])
         group("Advanced", [o for o in iso if o.key in core.ADVANCED_KEYS])
 
         # hide single /dev nodes (--blacklist)
@@ -1396,24 +1605,40 @@ class MainWindow(QMainWindow):
             flags=flags, runner="native" if all(g.runner == "native" for g in sel) else "wine",
             wl_rw=lines("FJ_WL_RW"), wl_ro=lines("FJ_WL_RO"), net_allow=lines("FJ_NET_ALLOW"),
             hooks=hooks, home=os.path.expanduser("~"))
-        self.posture_card.set_posture(wq_posture.score(inp), sel[0].name if len(sel) == 1 else f"{len(sel)} games")
+        self.posture_card.set_posture(wq_posture.score(inp), sel[0].title if len(sel) == 1 else f"{len(sel)} games")
 
     def _sync_preset(self, relaxed: int = 0):
         states = {}
         for k, b in self.boxes.items():
             st = b.checkState()
             states[k] = None if st == Partial else st == Checked
-        name = core.preset_match(states)
+        sel = self.loaded_games()
+        runners = {g.runner for g in sel}
+        extra = self.text_value("FJ_SECCOMP_EXTRA") if "FJ_SECCOMP_EXTRA" in self.texts else None
+        name = core.preset_match(states, runners.pop() if len(runners) == 1 else None, extra)
         self.preset_btns[name].setChecked(True)
         self.preset_note.setText(core.PRESET_NOTES[name] if name in core.PRESET_NOTES else
                                  f"{relaxed} setting{'s' if relaxed != 1 else ''} weaker than Strict. "
                                  "Tooltips explain each one.")
 
     def _apply_preset(self, name: str):
-        want = core.PRESETS.get(name)
+        runners = {g.runner for g in self.loaded_games()}
+        if name == "Trusted" and len(runners) > 1:       # Windows and Linux games get different boxes
+            self.statusBar().showMessage("Trusted differs for Windows and Linux games: select one kind at a time.", 8000)
+            self._sync_preset()
+            return
+        runner = runners.pop() if runners else "wine"
+        want = core.preset_for(name, runner)
         if want is None:                 # "Custom" is a result, not an action
             self._sync_preset()
             return
+        combo = self.texts.get("FJ_SECCOMP_EXTRA")
+        if combo is not None:            # Strict blocks ptrace + cross-process memory here, the others don't
+            cur = self.text_value("FJ_SECCOMP_EXTRA")
+            new = core.preset_extra_syscalls(name, runner, cur)
+            if new != cur:
+                combo.setEditText(new)
+                self._mark("FJ_SECCOMP_EXTRA")
         for key, on in want.items():
             box = self.boxes.get(key)
             state = Checked if on else Unchecked
@@ -1704,29 +1929,38 @@ class MainWindow(QMainWindow):
     def populate(self):
         keep = {i.data(0, Qt.ItemDataRole.UserRole) for i in self.tree.selectedItems()}
         self.tree.blockSignals(True)
+        self.tree.setSortingEnabled(False)            # re-enabled by refresh_rows, once the rows have their sort keys
         self.tree.clear()
         for g in self.games:
             exe_short = os.path.basename(g.exe) if g.exe else "—"
             if g.runner == "native":
                 exe_short = f"native: {exe_short}"
-            it = QTreeWidgetItem([g.name, exe_short, "", "", "", "", ""])
-            it.setData(0, Qt.ItemDataRole.UserRole, g.name)
-            it.setToolTip(0, g.name)
+            it = _SortItem([g.title, exe_short, "", "", "", "", ""])
+            it.setData(0, Qt.ItemDataRole.UserRole, g.name)           # identity = folder name; the text is the display name
+            it.setToolTip(0, g.title)
             it.setToolTip(1, g.exe or "No executable set")
+            f = it.font(0)
+            f.setBold(True)                                  # the name leads the row now that it has a picture
+            it.setFont(0, f)
             self.tree.addTopLevelItem(it)
             if g.name in keep:
                 it.setSelected(True)
         self.tree.blockSignals(False)
-        if self.games:
-            fm = self.tree.fontMetrics()
-            need = min(max(max(fm.horizontalAdvance(g.name) for g in self.games) + 30, 140), 300)
-            if not self._col0_sized or need > self.tree.columnWidth(0):
-                self.tree.setColumnWidth(0, need)
-                self._col0_sized = True
+        self._fit_name_col()
         self.refresh_rows()
         self.apply_filter()
 
+    def _fit_name_col(self):
+        if self.games:
+            fm = self.tree.fontMetrics()
+            need = min(max(max(fm.horizontalAdvance(g.title) for g in self.games) * 1.08 + 30 + wq_gamelist.ICON, 170), 320)
+            need = int(need)                                 # the names are bold, so a little wider than the plain width
+            if not self._col0_sized or need > self.tree.columnWidth(0):
+                self.tree.setColumnWidth(0, need)
+                self._col0_sized = True
+
     def refresh_rows(self):
+        self.tree.setSortingEnabled(False)            # changing a cell must not re-sort the list while we walk it
         for i in range(self.tree.topLevelItemCount()):
             it = self.tree.topLevelItem(i)
             g = self.by_name.get(it.data(0, Qt.ItemDataRole.UserRole))
@@ -1758,13 +1992,60 @@ class MainWindow(QMainWindow):
             for col, (text, status) in ((2, loc), (3, net), (4, xe), (5, st), (6, lr)):
                 it.setText(col, text)
                 it.setData(col, Qt.ItemDataRole.UserRole + 1, status)
+            it.setText(0, g.title)                                                 # a rename shows up here
+            it.setData(0, Qt.ItemDataRole.UserRole + 2, g.title.lower())           # sort keys, see _SortItem
+            it.setData(1, Qt.ItemDataRole.UserRole + 2, os.path.basename(g.exe).lower() if g.exe else "")
+            it.setData(3, Qt.ItemDataRole.UserRole + 2, ("off", "filtered", "learn", "open").index(mode))
+            it.setData(6, Qt.ItemDataRole.UserRole + 2, float(run_time or 0))      # newest run = largest
             it.setToolTip(2, f"{g.path}\n\n{why}")
             it.setToolTip(1, str(core.exe_path(g.path, g.exe)) if g.exe else "")
             post = wq_posture.posture_for_game(g, self.defaults)
-            it.setIcon(0, wq_visuals.shield_icon(post, self.theme))
-            it.setToolTip(0, f"{g.path}\n\n{post.tooltip(g.name)}")
+            self.game_icons.request(g)                       # no-op unless the program changed; a thread does the work
+            it.setIcon(0, self.game_icons.row_icon(g, post, self.theme))
+            it.setToolTip(0, f"{g.path}\n\n{post.tooltip(g.title)}" if g.title == g.name else
+                          f"{g.title}  (folder: {g.name})\n{g.path}\n\n{post.tooltip(g.title)}")
+        self.tree.setSortingEnabled(True)
         self.refresh_colors()
         self._fit_cols()
+
+    def rename_game(self):
+        """Change the name the list shows. Only a one-line file in the game's folder changes; the folder, launcher,
+        prefix, logs and Lutris entry keep the old name, so nothing that finds the game by it can break."""
+        g = self.single()
+        if g is None:
+            QMessageBox.information(self, "Select a game", "Select exactly one game to rename.")
+            return
+        text, ok = QInputDialog.getText(
+            self, "Rename game",
+            f"Name shown in the list (the folder “{g.name}” keeps its name).\nLeave it empty to go back to the folder name.",
+            QLineEdit.EchoMode.Normal, g.title)
+        if not ok or core.clean_title(text) == g.title:
+            return
+        try:
+            g.label = core.write_title(g.path, text)
+        except OSError as e:
+            QMessageBox.warning(self, "Could not rename", f"{e}\n\nThe name was not changed.")
+            return
+        self._fit_name_col()
+        self.refresh_rows()
+        self.apply_filter()
+        self._refresh_posture()                              # labels that carry the name; staged edits are left alone
+        self.refresh_net_banner()
+        self.refresh_alerts(force=True)
+        self.statusBar().showMessage(f"Renamed to {g.title}" if g.label else f"{g.name}: back to the folder name", 6000)
+
+    def _on_game_icon(self, name: str):
+        """The background thread found (or gave up on) a game's icon: redraw just that row."""
+        g = self.by_name.get(name)
+        if g is None:
+            return
+        self.game_icons.picture(name)                        # load the cached PNG on this thread
+        post = wq_posture.posture_for_game(g, self.defaults)
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it.data(0, Qt.ItemDataRole.UserRole) == name:
+                it.setIcon(0, self.game_icons.row_icon(g, post, self.theme))
+                break
 
     def _fit_cols(self):
         """Grow the fixed-width columns (Location..Last run) just enough for their header and longest cell, so
@@ -1803,10 +2084,18 @@ class MainWindow(QMainWindow):
         """Hide games that don't match the filter box. Selected rows always stay visible,
         so Apply/Launch never act on a game you can't see."""
         q = self.filter.text().strip().lower()
+        if not q and not self._filter_hid:          # nothing typed and nothing hidden: a selection change has no work here
+            self.update_summary()
+            return
+        hid = False
         for i in range(self.tree.topLevelItemCount()):
             it = self.tree.topLevelItem(i)
-            hay = f"{it.text(0)} {it.text(1)}".lower()
-            it.setHidden(bool(q) and q not in hay and not it.isSelected())
+            hay = f"{it.text(0)} {it.text(1)} {it.data(0, Qt.ItemDataRole.UserRole)}".lower()   # shown name and folder name
+            hide = bool(q) and q not in hay and not it.isSelected()
+            if it.isHidden() != hide:
+                it.setHidden(hide)
+            hid = hid or hide
+        self._filter_hid = hid
         self.update_summary()
 
     def update_summary(self):
@@ -1854,10 +2143,12 @@ class MainWindow(QMainWindow):
     def _save_session(self):
         d = self.settings.data
         d["geometry"] = bytes(self.saveGeometry().toBase64()).decode()
-        d["splitter"] = self.split.sizes()
+        d["splitter"] = getattr(self, "_split_before", None) or self.split.sizes()
         d["tab"] = self.tabs.currentIndex()
         d["last_games"] = list(self.loaded)
         d["hidden_cols"] = [i for i in range(len(self.COLS)) if self.tree.isColumnHidden(i)]
+        d["sort_col"] = self.tree.header().sortIndicatorSection()
+        d["sort_desc"] = self.tree.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
         try:
             self.settings.save()
         except OSError:
@@ -1875,9 +2166,14 @@ class MainWindow(QMainWindow):
         self.runs_tab.refresh_theme()
         self.entropy_tab.refresh_theme()
         self.findings_tab.refresh_theme()
+        self._report_theme()
         self.refresh_rows()                            # shield icons are drawn in theme colours
         self.posture_card.set_posture(self.posture_card.post, self.posture_card.who)
         self.host_map.update()
+
+    def _report_theme(self):
+        t = self.theme.available_themes().get(self.settings.data["theme"])
+        self.report_tab.set_theme(self.theme.tokens, self.theme.mode, t, self.settings.data.get("font_family", ""))
 
     def refresh_colors(self):
         m = {"ok": "ok", "warn": "warn", "bad": "error", "muted": "on_surface_variant"}
@@ -1935,6 +2231,8 @@ class MainWindow(QMainWindow):
         self.tree.blockSignals(False)
 
     def on_selection_changed(self, force: bool = False):
+        if self.tabs.currentWidget() is self.report_tab and wq_reportview.AVAILABLE:
+            QTimer.singleShot(0, lambda: self.open_run_web(auto=True))     # follow the selection while the report is open
         if self._busy:
             return
         if not force and not self.resolve_pending("Apply them before switching games?"):
@@ -1954,20 +2252,53 @@ class MainWindow(QMainWindow):
         self.refresh_hosts()
         self.refresh_alerts(force=True)
         self.refresh_extras()
+        self.update_actions()
+        self._sync_game_tabs()
+        self.update_apply_bar()
+
+    def update_actions(self):
+        """Enable/disable the toolbar, menu and button actions for the loaded games and what is running.
+        Cheap, and it does not touch the boxes: a game starting or ending must not reload the panel, or
+        edits that are not applied yet would be wiped from the boxes while still counted as pending."""
         sel = self.loaded_games()
         one = len(sel) == 1
         for a in (self.act_setup, self.act_exe, self.act_hook_pre, self.act_hook_post, self.act_dev, self.act_folder,
-                  self.act_remove):
+                  self.act_remove, self.act_lutris):
             a.setEnabled(one)
         self.add_menu_scripts.setEnabled(one)
-        self.act_launch.setEnabled(bool(sel))
+        # nothing to launch when every selected game is already running (launch() would silently do nothing)
+        self.act_launch.setEnabled(any(g.name not in self.procs and g.name not in self.baselining for g in sel))
         self.act_relax.setEnabled(one)
+        self.relax_btn.setEnabled(one)
+        self.shell_btn.setEnabled(one)
+        self.act_shell.setEnabled(one)
+        wine_one = one and sel[0].runner != "native"
+        self.cmd_btn.setEnabled(wine_one)
+        self.act_cmd.setEnabled(wine_one)
         self.act_stop.setEnabled(any(g.name in self.procs for g in sel))
-        self.xray_tab.set_game(self.single())
-        self.runs_tab.set_game(self.single())
-        self.entropy_tab.set_game(self.single())
-        self.findings_tab.set_game(self.single())
-        self.update_apply_bar()
+
+    # X-Ray, Runs, Entropy and Findings read files for the selected game (the Entropy tab even walks the whole game
+    # folder). Doing that for all four on every click made selecting a game slow, so only the tab on screen gets
+    # the game now; the others are brought up to date when they are opened (tabChanged).
+    _GAME_TABS = ("xray_tab", "runs_tab", "entropy_tab", "findings_tab")
+
+    def _sync_game_tabs(self):
+        g = self.single()
+        cur = self.tabs.currentWidget()
+        for name in self._GAME_TABS:
+            tab = getattr(self, name)
+            if tab is cur:
+                self._tab_game_stale.discard(name)
+                tab.set_game(g)
+            else:
+                self._tab_game_stale.add(name)
+
+    def _sync_opened_tab(self):
+        cur = self.tabs.currentWidget()
+        for name in self._GAME_TABS:
+            if name in self._tab_game_stale and getattr(self, name) is cur:
+                self._tab_game_stale.discard(name)
+                cur.set_game(self.single())
 
     def load_panel(self):
         sel = self.loaded_games()
@@ -2020,9 +2351,13 @@ class MainWindow(QMainWindow):
         self.boxes["FJ_NET_OPEN"].setEnabled(net)
         self.boxes["FJ_NET_DNS"].setEnabled(net and not opened)
         self.boxes["FJ_NET_LEARN"].setEnabled(net and not opened)
+        self.boxes["FJ_NET_LOG"].setEnabled(net and not opened)       # logged by the filter, which "open" has none of
         self.iface.setEnabled(net and not opened)
         x = self.boxes["FJ_XEPHYR"].checkState() != Unchecked
         self.xsize.setEnabled(x)
+        # which decoy groups only warn matters only while decoys are on and their alerts kill
+        self.texts["BAIT_WARN"].setEnabled(self.boxes["BAIT"].checkState() != Unchecked
+                                           and self.boxes["BAIT_KILL"].checkState() != Unchecked)
 
         note, wanted = "", self.iface.currentText().strip()
         if net and not opened:
@@ -2105,6 +2440,9 @@ class MainWindow(QMainWindow):
             v = ch.get(k)
             if v and not ok(v):
                 return f"“{v}” is not valid here. Use {hint}."
+        v = ch.get("BAIT_WARN")
+        if v and not core.valid_bait_groups(v):
+            return f"“{v}” is not valid here. Use decoy group names separated by commas: {', '.join(core.BAIT_GROUPS)}."
         for ln in ch.get("FJ_EXTRA_ARGS") or []:
             why = core.check_extra_arg(ln)
             if why:
@@ -2122,6 +2460,17 @@ class MainWindow(QMainWindow):
             r = QMessageBox.warning(
                 self, "Unrestricted network",
                 "This lets the game talk to anything you can reach, with no filtering.\n\nContinue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if r != QMessageBox.StandardButton.Yes:
+                return False
+        if ch.get("FJ_NO_GPU") == "1":
+            r = QMessageBox.warning(
+                self, "Turn off GPU access",
+                "The game will not be able to use your graphics card and will draw on the CPU instead.\n\n"
+                "• 3D games run very slowly, and some will not start at all.\n"
+                "• Proton games switch from DXVK (Vulkan) to WineD3D (OpenGL).\n"
+                "• Fine for 2D and low-end games.\n\n"
+                "In return, \"Drop supplementary groups\" really works on NVIDIA systems.\n\nContinue?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if r != QMessageBox.StandardButton.Yes:
                 return False
@@ -2143,7 +2492,7 @@ class MainWindow(QMainWindow):
         self.dirty.clear()
         self.staged.clear()
         self.reload_keep_selection()
-        self.statusBar().showMessage(f"Applied to {', '.join(g.name for g in games) or 'nothing'}", 5000)
+        self.statusBar().showMessage(f"Applied to {', '.join(g.title for g in games) or 'nothing'}", 5000)
         return True
 
     def reload_keep_selection(self):
@@ -2164,7 +2513,7 @@ class MainWindow(QMainWindow):
             return
         r = QMessageBox.question(
             self, "Reset to defaults",
-            f"Remove the per-game profile settings of {', '.join(g.name for g in games)}?\n"
+            f"Remove the per-game profile settings of {', '.join(g.title for g in games)}?\n"
             "They fall back to the default profile. Whitelists are kept.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if r != QMessageBox.StandardButton.Yes:
@@ -2258,7 +2607,7 @@ class MainWindow(QMainWindow):
             return
         hides = g.flag("FJ_PRIVATE_HOME", self.defaults)
         self.paths_banner.setText(
-            f"{g.name} — home is {'hidden by --private' if hides else 'NOT hidden (private home is off)'}.")
+            f"{g.title} — home is {'hidden by --private' if hides else 'NOT hidden (private home is off)'}.")
         rows = [("game folder", g.path, False), ("game/  (read-write)", g.path / "game", True)]
         if g.runner == "native":
             if (g.path / "home").exists():
@@ -2357,14 +2706,14 @@ class MainWindow(QMainWindow):
         mode = g.net_mode(self.defaults)
         log = g.flag("FJ_NET_LOG", self.defaults)
         if mode == "off":
-            txt, st = f"{g.name}: network is OFF. Nothing gets out.", "ok"
+            txt, st = f"{g.title}: network is OFF. Nothing gets out.", "ok"
         elif mode == "open":
-            txt, st = f"{g.name}: network is UNRESTRICTED. The whitelist is ignored.", "bad"
+            txt, st = f"{g.title}: network is UNRESTRICTED. The whitelist is ignored.", "bad"
         elif mode == "learn":
-            txt, st = (f"{g.name}: LEARN MODE. Everything is allowed and logged. "
+            txt, st = (f"{g.title}: LEARN MODE. Everything is allowed and logged. "
                        "Untick “Learn mode” in Protection to enforce the whitelist.", "warn")
         else:
-            txt, st = (f"{g.name}: network is FILTERED. Only the whitelist below (and DNS if allowed) gets out.", "warn")
+            txt, st = (f"{g.title}: network is FILTERED. Only the whitelist below (and DNS if allowed) gets out.", "warn")
         if not log:
             txt += "  Logging is off. Tick “Log connection attempts” in Protection to see what it tries."
         self.net_banner.setText(txt)
@@ -2545,7 +2894,7 @@ class MainWindow(QMainWindow):
         shown = "\n".join(add[:14]) + (f"\n… and {len(add) - 14} more" if len(add) > 14 else "")
         r = QMessageBox.question(
             self, "Stage learned destinations",
-            f"Add these {len(add)} destination{'s' if len(add) != 1 else ''} to {g.name}'s whitelist?\n\n{shown}\n\n"
+            f"Add these {len(add)} destination{'s' if len(add) != 1 else ''} to {g.title}'s whitelist?\n\n{shown}\n\n"
             "Only do this if you are happy for this game to talk to all of them. A game that was misbehaving while "
             "you recorded would have its destinations whitelisted too. Nothing is saved until you press Apply.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
@@ -2553,7 +2902,7 @@ class MainWindow(QMainWindow):
             return
         self.stage_list(g, "FJ_NET_ALLOW", have + add)
         extra = " The game's network is still OFF; enable it in Protection." if g.net_mode(self.defaults) == "off" else ""
-        self.statusBar().showMessage(f"Staged {len(add)} entries for {g.name}. Press Apply to save.{extra}", 9000)
+        self.statusBar().showMessage(f"Staged {len(add)} entries for {g.title}. Press Apply to save.{extra}", 9000)
 
     def clear_attempts(self):
         self.att_table.setRowCount(0)
@@ -2583,26 +2932,270 @@ class MainWindow(QMainWindow):
             self.launch(g)
         self.tabs.setCurrentWidget(self.monitor_tab)
 
-    def test_sandbox(self):
-        """Run probe.sh inside a throwaway native game that has the selected game's profile."""
+    def _sandbox_target(self):
+        """(game or None, defaults) for Test sandbox / Shell, or None if the user cancelled."""
         games = self.loaded_games()
         if self.pending_count():
-            r = QMessageBox.question(self, "Unapplied changes", "Apply pending changes before testing?",
+            r = QMessageBox.question(self, "Unapplied changes", "Apply pending changes first?",
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
                                      | QMessageBox.StandardButton.Cancel)
             if r == QMessageBox.StandardButton.Cancel:
-                return
+                return None
             if r == QMessageBox.StandardButton.Yes and not self.apply_changes():
-                return
+                return None
         g = None
         if games:
             # read the files again: the test must see what a launch would see
             g = core.Game(games[0].name, games[0].path, core.parse_kv(games[0].path / "game.conf"),
                           games[0].has_launcher)
-        defaults = core.parse_kv(self.qroot / core.DEFAULTS_NAME)
-        dlg = wq_sandboxtest.SandboxTestDialog(self, self.qroot, g, defaults)
+        return g, core.parse_kv(self.qroot / core.DEFAULTS_NAME)
+
+    def test_sandbox(self):
+        """Run probe.sh inside a throwaway native game that has the selected game's profile."""
+        t = self._sandbox_target()
+        if t is None:
+            return
+        dlg = wq_sandboxtest.SandboxTestDialog(self, self.qroot, t[0], t[1])
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dlg.show()
+
+    # runs in the terminal: the launcher, then a pause so a refused launch can be read
+    _SHELL_WRAP = ('"$@"; rc=$?; printf "\\nwq: sandbox shell ended (exit %s). Press Enter to close. " "$rc"; '
+                   'read -r _ </dev/tty')
+    _SHELL_TERM = ('source "$1/config.sh" >/dev/null 2>&1 || exit 3; t="$(detect_terminal 2>/dev/null)" || exit 2; '
+                   'term_run "$t" "$2" wq-shell bash -c "$4" _ "$3" "${@:5}"')
+
+    def open_sandbox_shell(self):
+        """Open a terminal with an interactive bash inside the sandbox profile of the selected game, or, when
+        that game is running, inside its running sandbox (the person is asked which)."""
+        run = self.single()
+        if run is not None and run.name in self.procs:
+            if self._ask_running(run, "shell") == "join":
+                self._join_running(run, "shell")
+            return
+        t = self._sandbox_target()
+        if t is None:
+            return
+        g, defaults = t
+        for tool in ("firejail", "inotifywait"):
+            if not shutil.which(tool):
+                QMessageBox.warning(self, "Missing tool", f"{tool} is not installed, the sandbox can't be started.")
+                return
+        if not self._confirm_offline("shell", g.title if g else "No game"):
+            return
+        try:
+            d = wq_probe.prepare(self.qroot, wq_probe.effective_profile(g, defaults),
+                                 src=wq_probe.SHELL_SRC, test_dir=wq_probe.SHELL_DIR)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Can't set up the shell", str(e))
+            return
+        name = g.name if g else "defaults"
+        title = g.title if g else "the default profile"
+        self._spawn_terminal(name, f"Offline audit shell: {name}", d / "launch-quarantine.sh", self._SHELL_WRAP,
+                             "sandbox shell", f"[{name}] opening an OFFLINE audit shell (a fresh sandbox, the game is not running)",
+                             mode="offline", kind="shell", who=title)
+
+    def _confirm_offline(self, what: str, title: str) -> bool:
+        """The game is not running: say that the shell / CMD will be an OFFLINE audit in a fresh sandbox (the
+        running-game case has its own choice dialog, _ask_running). False = the person cancelled."""
+        if QGuiApplication.platformName() == "offscreen":        # the UI tests have nobody to click it
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(f"Offline audit {what}")
+        box.setText(f"{title} is not running.")
+        box.setInformativeText(
+            f"This opens an OFFLINE audit {what}: a fresh sandbox with the game's profile, to inspect the environment "
+            f"(files, prefix, mounts, limits) as the game would see it. Nothing of the game is running.\n\n"
+            f"To get a LIVE {what} inside the running game instead, start the game first, then press the button again.")
+        ok = box.addButton("Open offline audit", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(ok)
+        box.exec()
+        return box.clickedButton() is ok
+
+    def _ask_running(self, g: core.Game, what: str) -> str | None:
+        """The game is running: open the shell/CMD inside its running sandbox ("join"), or in a separate new one.
+        A separate one can't run next to the game (same prefix, same logs), so that answer only says to stop it first."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(f"{what} while {g.title} is running")
+        box.setText(f"{g.title} is running.")
+        box.setInformativeText(
+            f"LIVE: the {what} opens inside the running sandbox, next to the game. It sees what the game sees, and "
+            f"what you change can affect the running game.\n\n"
+            f"OFFLINE audit: a fresh sandbox with the game's profile, to inspect the environment without the game "
+            f"running. That needs the game stopped first.")
+        join = box.addButton("Live (inside the running sandbox)", QMessageBox.ButtonRole.AcceptRole)
+        sep = box.addButton("Offline audit (stop the game first)", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(join)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is join:
+            return "join"
+        if clicked is sep:
+            QMessageBox.information(self, "Shut the application down first",
+                                    f"An offline audit {what} is a separate sandbox, and it can't run next to {g.title}. "
+                                    f"Please stop the game first, then open the {what} again.")
+        return None
+
+    def _join_running(self, g: core.Game, mode: str):
+        """Open `mode` ("shell" or "cmd") in a terminal inside the running sandbox of g (join-sandbox.sh)."""
+        if not shutil.which("firejail"):
+            QMessageBox.warning(self, "Missing tool", "firejail is not installed, the sandbox can't be joined.")
+            return
+        if wq_join.find(g.name) is None:
+            QMessageBox.information(self, "No sandbox yet",
+                                    f"{g.title} has no running sandbox to join: it may still be scanning or starting, "
+                                    "or it is a game started before this feature (stop it and launch it again).")
+            return
+        what = "CMD session" if mode == "cmd" else "sandbox shell"
+        self._spawn_terminal(g.name, f"LIVE {'Wine CMD' if mode == 'cmd' else 'shell'} (game running): {g.name}", wq_join.JOIN_SCRIPT,
+                             self._CMD_WRAP if mode == "cmd" else self._SHELL_WRAP, what,
+                             f"[{g.name}] opening a LIVE {what} inside the running sandbox",
+                             args=(wq_join.sandbox_name(g.name), mode), mode="live", kind=mode, who=g.title)
+
+    @staticmethod
+    def _session_banner(mode: str, kind: str, who: str) -> str:
+        """What the terminal prints first, so it is clear which kind of session this is. mode: "live" (joined to the
+        running sandbox of a game) or "offline" (a fresh sandbox, nothing of the game running). kind: "shell"|"cmd"."""
+        prog = "Wine's cmd.exe" if kind == "cmd" else "a shell"
+        if mode == "live":
+            head = f"LIVE {kind.upper()}: inside the RUNNING sandbox of {who}"
+            body = (f"{who} is running right now. This is {prog} next to the game: it sees what the game sees, and "
+                    "what you change (files, prefix, processes) can affect the running game. It ends when the game ends.")
+        else:
+            head = f"OFFLINE AUDIT {kind.upper()}: a fresh sandbox, {who} is NOT running"
+            body = (f"This is {prog} in a new sandbox with {who}'s profile, to inspect the environment as the game "
+                    "would see it (files, prefix, mounts, limits). Nothing of the game is running. Closing it ends "
+                    "this sandbox.")
+        colour = "1;31" if mode == "live" else "1;36"
+        line = "=" * min(78, max(len(head), 40))
+        return (f'printf "\\033[{colour}m%s\\n%s\\033[0m\\n%s\\n\\n" {shlex.quote(line)} {shlex.quote(head)} '
+                f'{shlex.quote(body)}; ')
+
+    def _spawn_terminal(self, name, title, launcher, wrap, what, note, env_extra=None, on_done=None, args=(),
+                        mode=None, kind="shell", who=""):
+        """Start `launcher` (with `args`) in a terminal emulator (config.sh's detect_terminal / term_run). Not tracked as a run.
+        mode "live" / "offline" makes the terminal say first which kind of session it is (see _session_banner)."""
+        if mode:
+            wrap = self._session_banner(mode, kind, who or name) + wrap
+        p = QProcess(self)
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        p.setStandardInputFile(os.devnull)
+        env = QProcessEnvironment.systemEnvironment()
+        env.remove("WQ_RUN_EXE")
+        env.remove("WQ_WINE_CMD")
+        env.insert("WQ_XRAY_BASELINE", "0")
+        env.insert("WQ_SHELL_MODE", "live" if mode == "live" else "offline")     # shell.sh puts it in the prompt
+        env.insert("WQ_NO_XEPHYR", "1")         # a shell / CMD has no window of its own: no empty Xephyr pops up
+        for k, v in (env_extra or {}).items():
+            if v is None:
+                env.remove(k)
+            else:
+                env.insert(k, v)
+        p.setProcessEnvironment(env)
+        shells = self.__dict__.setdefault("_shell_procs", [])
+        shells.append(p)
+
+        def done(code, _st=None, p=p):
+            if p not in shells:
+                return
+            shells.remove(p)
+            p.deleteLater()
+            if on_done:
+                on_done()
+            if code == 2:
+                QMessageBox.warning(self, "No terminal", "No terminal emulator was found. Install one (konsole, kitty, "
+                                    "xterm, ...) or set ALERT_TERMINAL in config.local.sh.")
+            elif code == 3:
+                QMessageBox.warning(self, f"Can't start the {what}", "config.sh could not be loaded.")
+        p.finished.connect(done)
+        p.errorOccurred.connect(lambda _e, p=p: done(-1, None, p) if p.state() == QProcess.ProcessState.NotRunning else None)
+        p.start("bash", ["-c", self._SHELL_TERM, "_", str(self.qroot), title, str(launcher), wrap, *map(str, args)])
+        self.console.appendPlainText(note)
+
+    # Wine's own command prompt, run as a one-time launch of the game (WQ_RUN_EXE, like "Run setup file") with
+    # WQ_WINE_CMD=1 so _umu-run-wrapper attaches it to the terminal. Same prefix, profile and monitor as a real launch.
+    _CMD_EXE = "@prefix/drive_c/windows/system32/cmd.exe"
+    _CMD_WRAP = ('"$@"; rc=$?; printf "\\nwq: CMD session ended (exit %s). Press Enter to close. " "$rc"; '
+                 'read -r _ </dev/tty')
+
+    def open_wine_cmd(self):
+        """Open a terminal with Wine's cmd.exe inside the sandbox, in the selected Wine game's own prefix."""
+        g = self.single()
+        if g is None:
+            QMessageBox.information(self, "Select a game", "Select exactly one game first.")
+            return
+        if g.runner == "native":
+            QMessageBox.information(self, "Wine games only", "CMD is for Wine games. Use Shell for a native game.")
+            return
+        if g.name in self.procs:
+            if self._ask_running(g, "CMD") == "join":
+                self._join_running(g, "cmd")
+            return
+        if g.name in self.baselining or g.name in self.__dict__.get("_cmd_open", ()):
+            QMessageBox.information(self, "Already running", f"{g.title} is starting or has a CMD open. Stop it first.")
+            return
+        if not self.resolve_pending("Apply them before opening CMD?"):
+            return
+        script = g.path / "launch-quarantine.sh"
+        if not script.exists():
+            QMessageBox.warning(self, "No launcher", f"{script} does not exist. Re-create the game with Add > New game.")
+            return
+        if not shutil.which("firejail"):
+            QMessageBox.warning(self, "Missing tool", "firejail is not installed, the sandbox can't be started.")
+            return
+        cmd = g.path / "prefix" / "drive_c" / "windows" / "system32" / "cmd.exe"
+        if not (g.path / "prefix" / "system.reg").is_file():
+            QMessageBox.warning(self, "No prefix yet",
+                                f"{g.path / 'prefix'} has no system.reg, so Wine has not made a prefix there. "
+                                "Launch the game once, then try again.")
+            return
+        real = os.path.realpath(cmd)
+        proton_ok = (cmd.is_symlink() and os.path.isfile(real) and os.path.basename(real) == "cmd.exe"
+                     and real.startswith(os.path.realpath(self.qroot / "_proton") + os.sep))   # Proton's own cmd.exe
+        if not proton_ok and not core.exe_inside_game(g.path, self._CMD_EXE):
+            if cmd.is_symlink():
+                why = f"{cmd} is a symlink to {os.path.realpath(cmd)}, outside the prefix, which the launcher refuses."
+            elif not cmd.exists():
+                why = f"{cmd} does not exist."
+            else:
+                why = f"{cmd} is not usable."
+            QMessageBox.warning(self, "cmd.exe not usable", why)
+            return
+        if not self._confirm_offline("CMD", g.title):
+            return
+        if self.xray_tab.auto_baseline:
+            # same as launch(): snapshot first so X-Ray shows what this CMD session changed
+            self.baselining.add(g.name)
+            self.console.appendPlainText(f"[{g.name}] taking the X-Ray baseline…")
+            self.xray_tab.baseline_for(g, lambda g=g, script=script: self._start_wine_cmd(g, script))
+            return
+        self._start_wine_cmd(g, script)
+
+    def _start_wine_cmd(self, g: core.Game, script: Path):
+        self.baselining.discard(g.name)
+        self.__dict__.setdefault("_cmd_open", set()).add(g.name)
+        extra = {"WQ_RUN_EXE": self._CMD_EXE, "WQ_WINE_CMD": "1"}
+        if self.xray_tab.auto_baseline:
+            extra["WQ_XRAY_BASELINE"] = None        # the UI just took it; the launcher only re-takes it for a fresh prefix
+        self._spawn_terminal(g.name, f"Offline audit CMD: {g.name}", script, self._CMD_WRAP, "CMD session",
+                             f"[{g.name}] opening an OFFLINE audit CMD (a fresh sandbox, the game is not running)", env_extra=extra,
+                             on_done=lambda n=g.name: self._wine_cmd_closed(n), mode="offline", kind="cmd", who=g.title)
+
+    def _wine_cmd_closed(self, name: str):
+        self.__dict__.setdefault("_cmd_open", set()).discard(name)
+        self.refresh_rows()
+        self.update_actions()
+        self.refresh_alerts(force=True)
+        g = self.by_name.get(name)
+        if g:
+            self.xray_tab.run_finished(g)
+            self.runs_tab.run_finished(g)
+            self.findings_tab.refresh()
+        self.console.appendPlainText(f"[{name}] CMD session closed")
 
     def relax_selected(self):
         g = self.single()
@@ -2630,6 +3223,9 @@ class MainWindow(QMainWindow):
         """run_exe: a file in game/ to run once instead of EXE= (a setup file); game.conf is not changed."""
         if g.name in self.procs or g.name in self.baselining:
             return
+        if g.name in self.__dict__.get("_cmd_open", ()):
+            QMessageBox.information(self, "CMD is open", f"A CMD session of {g.name} is still open. Close it first.")
+            return
         script = g.path / "launch-quarantine.sh"
         if not script.exists():
             QMessageBox.warning(self, "No launcher", f"{script} does not exist. Re-create the game with Add > New game.")
@@ -2654,7 +3250,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Select a game", "Select exactly one game first.")
             return
         if g.name in self.procs:
-            QMessageBox.information(self, "Already running", f"{g.name} is running. Stop it first.")
+            QMessageBox.information(self, "Already running", f"{g.title} is running. Stop it first.")
             return
         if not self.resolve_pending("Apply them before running the setup file?"):
             return
@@ -2703,7 +3299,8 @@ class MainWindow(QMainWindow):
         if run_exe:
             env.insert("WQ_RUN_EXE", run_exe)
         p.setProcessEnvironment(env)
-        self.procs[g.name] = {"proc": p, "buf": ""}
+        # "tail": the launcher's last lines, so a launch that dies at once can say why (on_finished)
+        self.procs[g.name] = {"proc": p, "buf": "", "tail": [], "t0": time.time()}
         self.watch.start(g.name, g.path)
         self.runs_tab.begin_launch(g.name)
         p.readyReadStandardOutput.connect(lambda n=g.name: self.on_output(n))
@@ -2719,7 +3316,7 @@ class MainWindow(QMainWindow):
             p.start("setsid", [str(script)])
         self.console.appendPlainText(f"[{g.name}] launching {script}")
         self.refresh_rows()
-        self.load_all()
+        self.update_actions()
 
     # kernel log tail
     def showEvent(self, e):
@@ -2768,6 +3365,9 @@ class MainWindow(QMainWindow):
             if not line:
                 continue
             self.console.appendPlainText(f"[{name}] {line}")
+            tail = d.setdefault("tail", [])
+            tail.append(line)
+            del tail[:-80]
             self.runs_tab.feed_launch_line(name, line)
             hit = core.parse_connect(line)
             if hit:
@@ -2785,10 +3385,12 @@ class MainWindow(QMainWindow):
     def on_finished(self, name: str, code: int):
         self.on_output(name)
         self.console.appendPlainText(f"[{name}] exited with code {code}")
-        self.procs.pop(name, None)
+        info = self.procs.pop(name, None) or {}
+        was_stopped = name in self.stopping
         self.stopping.discard(name)
         self.refresh_rows()
-        self.load_all()
+        self.update_actions()
+        self.refresh_alerts(force=True)
         g = self.by_name.get(name)
         if g:
             self.xray_tab.run_finished(g)
@@ -2802,10 +3404,41 @@ class MainWindow(QMainWindow):
             self.notify(*msg)
         self.statusBar().showMessage(f"{name} exited" + ("" if code == 0 else f" with code {code}")
                                      + (f" — {vtext}" if verdict != "never" else ""), 10000)
+        self._explain_early_failure(name, code, info, was_stopped)
         if verdict in ("alert", "blocked", "leak") and self.tabs.currentWidget() is not self.monitor_tab:
             self.tabs.tabBar().setTabText(self.tabs.indexOf(self.monitor_tab), "Monitor ●")
         if verdict in ("alert", "blocked", "leak") and self.tabs.currentWidget() is not self.runs_tab:
             self.tabs.tabBar().setTabText(self.tabs.indexOf(self.runs_tab), "Runs ●")
+        self._report_sig = None                           # the run picker reads the new log the next time the tab is shown
+        if g and verdict in ("alert", "blocked", "leak", "notes", "tainted"):
+            self._report_for = name
+            self.btn_view_report.setToolTip(f"Open the report of {g.title}'s last run")
+            self.btn_view_report.setText(f"View report: {g.title}" if len(g.title) <= 28 else "View report")
+            self.btn_view_report.show()
+        if verdict in ("alert", "blocked", "leak") and self.tabs.currentWidget() is not self.report_tab:
+            self.tabs.tabBar().setTabText(self.tabs.indexOf(self.report_tab), "Report ●")
+        if (g and verdict in ("alert", "blocked", "leak") and self.settings.data.get("report_on_alert")
+                and self.single() is g and wq_reportview.AVAILABLE):
+            self.open_run_web()                               # switches to the Report tab
+        elif self.tabs.currentWidget() is self.report_tab and g and self.single() is g:
+            self.open_run_web(auto=True)                      # already looking at it: show the finished run
+
+    def _explain_early_failure(self, name: str, code: int, info: dict, was_stopped: bool):
+        """A launch that ends with an error within a minute and printed a message the launcher is known to
+        print (Proton missing, firejail blocked, no start file, config refused...) gets a plain-language
+        explanation, instead of just 'exited with code 1' in the status bar. A game that crashes on its
+        own, or one you stopped, is left alone."""
+        if code == 0 or was_stopped or not info:
+            return
+        if time.time() - info.get("t0", 0.0) > 60:
+            return
+        why = core.explain_launch_failure(code, "\n".join(info.get("tail", [])))
+        if why is None:
+            return
+        headline, advice = why
+        self.console.appendPlainText(f"[{name}] {headline} {advice}")
+        self.statusBar().showMessage(f"{name} did not start: {headline}", 15000)
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, f"{name} did not start", f"{headline}\n\n{advice}"))
 
     # desktop notifications
     def notify(self, title: str, body: str, urgency: str = "normal", force: bool = False) -> bool:
@@ -2903,7 +3536,7 @@ class MainWindow(QMainWindow):
             if force or self._alert_sig != (g.name, None):
                 self.alerts.setPlainText("")
                 self.alert_badge.setVisible(False)
-                self.alert_title.setText(f"Monitor alerts — {g.name}: no alert logs yet")
+                self.alert_title.setText(f"Monitor alerts — {g.title}: no alert logs yet")
                 self._alert_sig = (g.name, None)
             return
         latest = logs[-1]
@@ -2925,7 +3558,7 @@ class MainWindow(QMainWindow):
         self.refresh_rows()
         self.alerts.verticalScrollBar().setValue(self.alerts.verticalScrollBar().maximum())
         self.update_badge(text, g.path)
-        self.alert_title.setText(f"Monitor alerts — {g.name} / {latest.name}")
+        self.alert_title.setText(f"Monitor alerts — {g.title} / {latest.name}")
 
     def _on_taint_cleared(self):
         self._alert_sig = None          # the badge is redrawn even though the log did not change
@@ -3034,7 +3667,34 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not write game.conf", str(e))
             return
         self.reload_keep_selection()
-        self.statusBar().showMessage(f"{g.name}: executable set to {rel}", 6000)
+        self.statusBar().showMessage(f"{g.title}: executable set to {rel}", 6000)
+
+    def add_to_lutris(self):
+        """Ask for the Lutris name and stub of the selected game, then add (or refresh, or remove) its entry."""
+        g = self.single()
+        if g is None:
+            QMessageBox.information(self, "Select a game", "Select exactly one game to add to Lutris.")
+            return
+        launcher = Path(g.path) / "launch-quarantine.sh"
+        if not launcher.is_file():
+            QMessageBox.warning(self, "No launcher", f"{g.title} has no launch-quarantine.sh. Run ./update-launchers.sh --apply first.")
+            return
+        dlg = wq_dialogs.LutrisDialog(self, g.title, str(g.path), wq_lutris.is_listed(g.path),
+                                      wq_lutris.lutris_dirs() is not None)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            if dlg.removed:
+                wq_lutris.remove(g.path)
+                self.statusBar().showMessage(f"Removed {g.title} from Lutris", 8000)
+                return
+            name, stub = dlg.values()
+            res = wq_lutris.add(g.path, name, stub)
+        except Exception as e:                      # LutrisError, OSError, sqlite3.Error
+            QMessageBox.critical(self, "Lutris", f"Could not update Lutris:\n\n{e}\n\nNothing else was changed.")
+            return
+        self.statusBar().showMessage(
+            f"{'Added' if res == 'added' else 'Updated'} {name} in Lutris. Restart Lutris to see it.", 10000)
 
     def remove_game(self):
         """Move the selected game to the Trash. No Trash on this drive: move it into
@@ -3044,7 +3704,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Select a game", "Select exactly one game to remove.")
             return
         if g.name in self.procs:
-            QMessageBox.warning(self, "Game is running", f"Stop {g.name} before removing it.")
+            QMessageBox.warning(self, "Game is running", f"Stop {g.title} before removing it.")
             return
         err = core.validate_removal(self.qroot, g.name)
         if err:
@@ -3058,7 +3718,7 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Remove game")
-        box.setText(f"Remove “{g.name}”?")
+        box.setText(f"Remove “{g.title}”?")
         box.setInformativeText(
             f"{g.path}\n\nAbout {core.human_size(size)}{'+' if truncated else ''}: the game files, the Wine "
             f"prefix, saves and logs. The folder goes to the system Trash, or to .trash inside the "
@@ -3083,18 +3743,144 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 QMessageBox.critical(self, "Could not move the game", f"{e}\n\nNothing was removed.")
                 return
+        if os.environ.get("WQ_LUTRIS_SYNC", "1") != "0":
+            try:
+                wq_lutris.remove(g.path)          # take it out of Lutris too; no Lutris is fine
+            except Exception:
+                pass
         self.staged.pop(g.name, None)
+        self.game_icons.forget(g.name)
         self.dirty.clear()
         self.refresh_game_list()
         self.loaded = []
         self.on_selection_changed(force=True)
         self.statusBar().showMessage(
-            f"Removed {g.name}" if moved_to is None else f"Moved {g.name} to {moved_to.parent}", 10000)
+            f"Removed {g.title}" if moved_to is None else f"Moved {g.title} to {moved_to.parent}", 10000)
+
+    def _view_finished_report(self):
+        """The status-bar button after a run: select that game and show its report."""
+        name, self._report_for = self._report_for, None
+        self.btn_view_report.hide()
+        if name and name in self.by_name:
+            if self.single() is None or self.single().name != name:
+                self.select_game(name)
+            self.open_run_web()
+
+    def _fill_report_runs(self, g, keep: str = ""):
+        """The Report tab's run picker: this game's runs, newest first (the 40 newest, so a game with years of logs
+        does not make the tab slow to open)."""
+        runs = core.run_logs(g.path)[:40]
+        self.report_tab.set_runs([(core.run_label(p), p.name) for p in runs], keep)
+        self._report_game, self._report_sig = g.name, (g.name, len(runs), runs[0].name if runs else "")
+
+    def open_run_web(self, auto: bool = False, log: str | None = None):
+        """Show a run of the selected game in the Report tab (or the browser): the newest run, which follows a run that
+        is still going, or the older run `log` (an alerts-*.log name) picked in the tab. Building a page is cheap and
+        only done when it is out of date. auto=True: called by selecting a game / opening the tab / the run picker, so
+        problems are said in the tab, not the status bar, and the tab is not switched to."""
+        def say(msg: str, ms: int = 8000):
+            if auto and wq_reportview.AVAILABLE:
+                self.report_tab.show_message(msg)
+            else:
+                self.statusBar().showMessage(msg, ms)
+        g = self.single()
+        if g is None:
+            say("Select a game first", 5000)
+            return
+        logs = Path(g.path) / "logs"
+        alerts = sorted(core.run_logs(g.path))          # oldest first; the last one is the newest run
+        script = Path(self.qroot) / "wq-graph.py"
+        if not alerts:
+            if wq_reportview.AVAILABLE:
+                self.report_tab.set_runs([])
+                self._report_game, self._report_sig = g.name, (g.name, 0, "")
+            say(f"{g.title} has no run logs yet. Launch it once (Ctrl+Enter), and its report shows here.")
+            return
+        if not script.is_file():
+            say(f"wq-graph.py not found in {self.qroot}")
+            return
+        if wq_reportview.AVAILABLE:                      # keep the picker in step with the game and its logs
+            same = self._report_game == g.name
+            chosen = log if log is not None else (self.report_tab.chosen_run() if same else "")
+            if self._report_sig != (g.name, min(len(alerts), 40), alerts[-1].name):
+                self._fill_report_runs(g, chosen if (logs / chosen).is_file() else "")
+        else:
+            chosen = log or ""
+        if chosen == alerts[-1].name:
+            chosen = ""                                   # the newest run is "Latest run": it follows a live run
+        if chosen and (logs / chosen).is_file() and wq_reportview.AVAILABLE:
+            src = logs / chosen                           # an older run: its own page, never graph-latest.html
+            out = src.with_name(src.name.replace("alerts-", "graph-").replace(".log", ".html"))
+            try:
+                fresh = out.is_file() and out.stat().st_mtime >= max(
+                    src.stat().st_mtime, script.stat().st_mtime, (script.parent / "wq-graph.template.html").stat().st_mtime)
+            except OSError:
+                fresh = False
+            if not fresh:
+                try:
+                    r = subprocess.run([sys.executable, "-I", str(script), str(g.path), str(src), "--out", str(out)],
+                                       capture_output=True, text=True, timeout=60)
+                except (OSError, subprocess.SubprocessError) as e:
+                    say(f"Could not build the report: {e}", 10000)
+                    return
+                if r.returncode != 0 or not out.is_file():
+                    say("Could not build the report: " + (r.stderr.strip().splitlines() or ["see wq-graph.py"])[-1], 10000)
+                    return
+            if self.report_tab.path != out:
+                self.report_tab.show_file(out)
+            if not auto:
+                self.tabs.setCurrentWidget(self.report_tab)
+            return
+        out = alerts[-1].with_name("graph-latest.html")
+        try:                                    # the page is already newer than its log and the builder: just show it
+            fresh = (auto and wq_reportview.AVAILABLE and out.is_file()
+                     and out.stat().st_mtime >= max(alerts[-1].stat().st_mtime, script.stat().st_mtime,
+                                                    (script.parent / "wq-graph.template.html").stat().st_mtime))
+        except OSError:
+            fresh = False
+        if fresh:
+            if self.report_tab.path != out:
+                self.report_tab.show_file(out)
+            return
+        try:
+            r = subprocess.run([sys.executable, "-I", str(script), str(g.path), str(alerts[-1]), "--follow"],
+                               capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            say(f"Could not build the report: {e}", 10000)
+            return
+        if r.returncode != 0 or not out.is_file():
+            say("Could not build the report: " + (r.stderr.strip().splitlines() or ["see wq-graph.py"])[-1], 10000)
+            return
+        try:                                    # follows this and later runs; exits at once if one is already running
+            subprocess.Popen([sys.executable, "-I", str(script), str(g.path), "--watch"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            pass
+        if wq_reportview.AVAILABLE:                 # show it in the app; the page keeps itself current while a run is live
+            if self.report_tab.path != out:
+                self.report_tab.show_file(out)
+            if not auto:
+                self.tabs.setCurrentWidget(self.report_tab)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(out)))
 
     def open_game_folder(self):
         g = self.single()
         if g is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(g.path)))
+
+    def open_logs_folder(self):
+        g = self.single()
+        if g is not None:
+            logs = g.path / "logs"
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs if logs.is_dir() else g.path)))
+
+    def copy_game_path(self):
+        g = self.single()
+        if g is not None:
+            QGuiApplication.clipboard().setText(str(g.path))
+            self.statusBar().showMessage(f"Copied {g.path}", 4000)
 
     def tree_menu(self, pos):
         it = self.tree.itemAt(pos)
@@ -3113,13 +3899,25 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_launch)
         m.addAction(self.act_stop)
         m.addAction(self.act_test)
+        m.addAction(self.act_shell)
+        _g = self.single()
+        if _g is not None and _g.runner != "native":
+            m.addAction(self.act_cmd)
         m.addSeparator()
         m.addAction(self.act_setup)
         m.addAction(self.act_exe)
+        m.addAction(self.act_lutris)
         m.addAction(self.act_folder)
+        one = self.single() is not None
+        m.addAction(self.act_rename)            # addAction(QAction) returns None, so don't chain on it
+        self.act_rename.setEnabled(one)         # shared with the F2 shortcut: restored after the menu closes
+        m.addAction("Open logs folder", self.open_logs_folder).setEnabled(one)
+        m.addAction("Copy game path", self.copy_game_path).setEnabled(one)
+        m.addAction(self.act_web)
         m.addSeparator()
-        m.addAction("Remove game…", self.remove_game)
+        m.addAction("Remove game…", self.remove_game).setEnabled(one)
         m.exec(self.tree.viewport().mapToGlobal(pos))
+        self.act_rename.setEnabled(True)        # rename_game() itself asks for exactly one game
 
     # /dev devices, scripts
     def refresh_extras(self):
@@ -3214,7 +4012,7 @@ class MainWindow(QMainWindow):
             return
         r = QMessageBox.warning(
             self, "Run outside the sandbox?",
-            f"{f}\n\nThis runs on your machine, outside the sandbox, every time {g.name} "
+            f"{f}\n\nThis runs on your machine, outside the sandbox, every time {g.title} "
             f"launches ({self.HOOK_TEXT[key]}). Only attach scripts you trust.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if r != QMessageBox.StandardButton.Yes:
@@ -3246,13 +4044,36 @@ class MainWindow(QMainWindow):
         self.theme.apply()
         if root_changed:
             self.qroot = Path(new["qroot"])
+            self.findings_tab.qroot = self.qroot       # its Scan now runs wq-prescan.sh from here
             self.rescan()
 
     def on_xray_changed(self, new: int, mod: int):
         if (new or mod) and self.tabs.currentWidget() is not self.xray_tab:
             self.tabs.tabBar().setTabText(self.tabs.indexOf(self.xray_tab), "X-Ray ●")
 
+    def _apply_games_pane(self, on_report: bool):
+        """Hide the game list on the Report tab when the tab's "Hide games" box is ticked (the report then gets the
+        whole window); show it again everywhere else. The splitter sizes are kept so the list returns as it was."""
+        hide = on_report and self.report_tab.games_hidden()
+        before = getattr(self, "_split_before", None)
+        if hide and before is None:
+            self._split_before = self.split.sizes()
+            self.games_pane.hide()
+        elif not hide and before is not None:
+            self.games_pane.show()
+            self.split.setSizes(before)
+            self._split_before = None
+
+    def _on_report_games_toggled(self, hidden: bool):
+        self.settings.data["report_hide_games"] = bool(hidden)
+        self._apply_games_pane(self.tabs.currentWidget() is self.report_tab)
+
     def tabChanged(self, i):  # noqa: N802
+        self._sync_opened_tab()
+        on_report = self.tabs.widget(i) is self.report_tab        # the report gets the whole window; the game list comes back after
+        if on_report and wq_reportview.AVAILABLE:
+            self.open_run_web(auto=True)                          # no need to press the report button first
+        self._apply_games_pane(on_report)
         if i == 2:
             self.tabs.tabBar().setTabText(2, "Network")
         elif self.tabs.widget(i) is self.monitor_tab:
@@ -3261,6 +4082,9 @@ class MainWindow(QMainWindow):
             self.tabs.tabBar().setTabText(i, "X-Ray")
         elif self.tabs.widget(i) is self.runs_tab:
             self.tabs.tabBar().setTabText(i, "Runs")
+        elif on_report:
+            self.tabs.tabBar().setTabText(i, "Report")
+            self.btn_view_report.hide()
 
     def closeEvent(self, e):  # noqa: N802
         if self.procs:
@@ -3276,6 +4100,7 @@ class MainWindow(QMainWindow):
         self.xray_tab.shutdown()
         self.entropy_tab.shutdown()
         self.findings_tab.shutdown()
+        self.report_tab.close()
         self._save_session()
         k = getattr(self, "_klog", None)
         if k is not None:
@@ -3344,7 +4169,14 @@ def main() -> int:
     theme.apply()
     win = MainWindow(settings, theme, qroot)
     win.tabs.currentChanged.connect(win.tabChanged)
+    wheel_guard = _WheelGuard(win)
+    guard_wheel(win, wheel_guard)
+    sweep = QTimer(win)                          # controls made later (rebuilt panels) get the guard too
+    sweep.timeout.connect(lambda: guard_wheel(win, wheel_guard))
+    sweep.start(2500)
     win.show()
+    if win.tabs.currentWidget() is win.report_tab:      # the app was closed on the Report tab: set it up as a tab switch would,
+        QTimer.singleShot(0, lambda: win.tabChanged(win.tabs.currentIndex()))      # once the window exists (a web view loaded while hidden can stay blank)
     return app.exec()
 
 

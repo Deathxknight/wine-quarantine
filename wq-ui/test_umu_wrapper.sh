@@ -40,4 +40,44 @@ out="$(run env)"
 out="$(run WQ_XALIA=1 WQ_PROTONFIXES=1)"
 [[ "$out" == *"ENV xalia=None fixes=None"* ]] && ok || bad "WQ_XALIA=1 / WQ_PROTONFIXES=1 turn them back on" "$out"
 
+# WQ_WINE_CMD=1 ("CMD" button): runs the prefix's cmd.exe by absolute path, from game/, attached to the terminal
+S32="$T/prefix/drive_c/windows/system32"; mkdir -p "$S32" "$T/gd/game"; : > "$S32/cmd.exe"
+cat > "$T/umu_cwd.py" <<'PY'
+import sys, os
+print("UMU RAN:", " ".join(sys.argv[1:]), "CWD:", os.getcwd())
+PY
+chmod +x "$T/umu_cwd.py"
+cmdrun() { ( cd "$S32" && env WINEPREFIX="$T/prefix" LUTRIS_UMU="$T/umu_cwd.py" GAMEDIR="$T/gd" WQ_WINE_CMD=1 WQ_XEPHYR_SIZE=800x600 "$@" \
+             bash "$SRC/_umu-run-wrapper" ./cmd.exe 2>&1 </dev/null ); }
+# no controlling terminal (setsid): refuses instead of hanging on /dev/null
+out="$(cmdrun setsid -w env 2>&1 || true)"
+[[ "$out" == *"no terminal to attach"* ]] && ok || bad "CMD without a terminal says so" "$out"
+# with a pty: same absolute cmd.exe, game/ as cwd, no virtual desktop even though Xephyr is on
+if command -v python3 >/dev/null 2>&1; then
+  out="$(python3 - "$S32" "$T" "$SRC" <<'PY'
+import os, pty, sys, subprocess
+s32, t, src = sys.argv[1:4]
+env = dict(os.environ, WINEPREFIX=f"{t}/prefix", LUTRIS_UMU=f"{t}/umu_cwd.py", GAMEDIR=f"{t}/gd", WQ_WINE_CMD="1", WQ_XEPHYR_SIZE="800x600")
+buf = b""
+def read(fd):
+    global buf
+    d = os.read(fd, 4096); buf += d; return d
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(s32); os.execvpe("bash", ["bash", f"{src}/_umu-run-wrapper", "./cmd.exe"], env)
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    buf += d
+os.waitpid(pid, 0)
+print(buf.decode(errors="replace"))
+PY
+)"
+  [[ "$out" == *"UMU RAN: $S32/cmd.exe CWD: $T/gd/game"* && "$out" != *"explorer.exe"* ]] && ok || bad "CMD with a terminal runs cmd.exe from game/" "$out"
+fi
+
 echo; echo "$PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

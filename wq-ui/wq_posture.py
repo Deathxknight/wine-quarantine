@@ -43,6 +43,8 @@ PENALTY: tuple[tuple[str, int, str, str], ...] = (
     ("FJ_NOU2F", 3, "Security keys visible", ""),
     ("FJ_NOTV", 1, "TV / DVB devices visible", ""),
     ("FJ_NODVD", 1, "Optical drives visible", ""),
+    ("FJ_NO_GPU", 2, "GPU driver is reachable", ""),
+    ("FJ_UMU_RO", 3, "Shared umu data is writable", ""),
     ("FJ_GAME_RO", 3, "Game can patch its own files", ""),
     ("FJ_PROTOCOL", 3, "Unusual socket families allowed", ""),
     ("FJ_IPC_NS", 2, "Shares host shared memory / IPC", ""),
@@ -52,15 +54,61 @@ PENALTY: tuple[tuple[str, int, str, str], ...] = (
     ("FJ_MDWX", 3, "Memory can be writable and executable", ""),
     ("FJ_RESTRICT_NS", 3, "Can create namespaces", ""),
     ("PRESCAN", 4, "No pre-launch scan", ""),
+    ("PRESCAN_ALLOW", 3, "Pre-launch scan never blocks a launch", ""),
     ("CLAM_SCAN", 3, "No ClamAV scan after runs", ""),
     ("MONITOR_SYS32_SCORE", 1, "system32 changes aren't scored", ""),
+    ("BAIT", 3, "No decoy files to catch stealers", ""),
+    ("BAIT_KILL", 2, "A decoy alert doesn't stop the game", ""),
     ("YARA_SCAN", 2, "No YARA scan", ""),
     ("CAPA_SCAN", 1, "No capa behaviour scan", ""),
     ("FJ_MACHINE_ID", 2, "Can recognise this PC", ""),
     ("FJ_NOROOT", 1, "Sees the real user namespace", ""),
     ("FJ_NOSOUND", 1, "Audio devices visible", ""),
 )
+# switches where OFF is the protective state (everything else in PENALTY is protective when on)
+INVERTED = frozenset({"PRESCAN_ALLOW"})
 PENALTY_BY_KEY = {k: (pts, title, runner) for k, pts, title, runner in PENALTY}
+
+# What is exposed while a setting is NOT in its protective state. Finding.detail uses this, not core.PLAIN:
+# PLAIN says what the protection does when it is ON ("Stops the game from creating new namespaces"), which reads
+# backwards under a "things weaken the sandbox" heading. A key missing here falls back to PLAIN, which is already
+# worded as the weak state for the inverted switches (PRESCAN_ALLOW) and MONITOR_SYS32_SCORE.
+RISK: dict[str, str] = {
+    "FJ_PRIVATE_HOME": "The game can see and read your real home folder: documents, browser data, keys.",
+    "FJ_SECCOMP": "Nothing blocks risky system calls, so an exploit has more ways to attack the kernel.",
+    "FJ_XEPHYR": "The game shares your real display, so it can watch your screen and keystrokes.",
+    "FJ_CAPS_DROP": "The game's processes keep their Linux capabilities (special powers).",
+    "FJ_NONEWPRIVS": "The game can gain extra privileges, for example through setuid programs.",
+    "FJ_NODBUS": "The game can talk to the desktop message bus, which controls many system services.",
+    "FJ_BLOCK_SOCKETS": "The game can reach the sockets that control docker, libvirt, gpg-agent and ssh-agent.",
+    "MONITOR_KILL": "When the monitor raises an alert the game keeps running; you only see the alert.",
+    "FJ_NOINPUT": "The game can read raw keyboard and mouse devices, so it could log keystrokes system-wide.",
+    "FJ_NOGROUPS": "The game inherits your group memberships (docker, input, wheel and so on).",
+    "FJ_PRIVATE_TMP": "The game shares your /tmp and can read other programs' temp files.",
+    "FJ_PRIVATE_DEV": "The game sees every device file in /dev, not a short list.",
+    "FJ_BLOCK_MEDIA": "The game can see USB sticks and other mounted drives.",
+    "FJ_NOVIDEO": "The game can use webcams.",
+    "FJ_NOU2F": "The game can talk to your security keys.",
+    "FJ_NOTV": "The game can use TV tuner devices.",
+    "FJ_NODVD": "The game can use optical drives.",
+    "FJ_NO_GPU": "The game can reach the graphics driver. Faster, but the driver is a larger attack surface.",
+    "FJ_UMU_RO": "The shared umu runtime folder is writable while the game runs, so a game could tamper with what the next one starts from.",
+    "FJ_GAME_RO": "The game can change its own folder, so malware could patch the game's files.",
+    "FJ_PROTOCOL": "The game can open unusual socket types that exploits have used.",
+    "FJ_IPC_NS": "The game shares the host's shared memory and message queues.",
+    "FJ_MEMFD": "The game can create anonymous in-memory files, a way to run code without touching the disk.",
+    "FJ_MDWX": "Memory can be writable and executable at once, so a program can write code into memory and run it.",
+    "FJ_RESTRICT_NS": "The game can create new namespaces, which many sandbox escapes rely on.",
+    "PRESCAN": "Nothing checks the game's files before it starts.",
+    "CLAM_SCAN": "Files the game changed are not scanned with ClamAV after a run.",
+    "YARA_SCAN": "The game's files are not checked against the YARA rules.",
+    "CAPA_SCAN": "The game's programs are not checked for persistence or keylogging behaviour.",
+    "BAIT": "No fake passwords, wallets or keys are planted, so a stealer would go unnoticed.",
+    "BAIT_KILL": "Touching a decoy file raises an alert but the game keeps running.",
+    "FJ_MACHINE_ID": "The game sees this PC's real machine ID, so it can recognise the computer.",
+    "FJ_NOROOT": "The game sees the real user namespace instead of one where only your user exists.",
+    "FJ_NOSOUND": "The game can use audio devices (this is what lets it make sound).",
+}
 
 NET_PENALTY = {"off": 0, "filtered": 6, "learn": 30, "open": 45}
 NET_TITLE = {
@@ -179,10 +227,10 @@ def score(inp: PostureInputs) -> Posture:
         if runner and runner != inp.runner:
             continue
         state = inp.flags.get(key)
-        if state is True:
+        if state is (key not in INVERTED):
             continue
         sev = "bad" if pts >= 8 else "warn" if pts >= 4 else "info"
-        detail = core.PLAIN.get(key, "")
+        detail = RISK.get(key) or core.PLAIN.get(key, "")
         if state is None:
             detail = "The selected games disagree on this. " + detail
         add(key, sev, title, detail, pts)

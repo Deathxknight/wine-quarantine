@@ -36,7 +36,7 @@ BOOL_OPTS: list[BoolOpt] = [
     BoolOpt("FJ_MACHINE_ID", "Spoof machine-id", True, "Random /etc/machine-id instead of this PC's (--machine-id).", "isolation"),
     BoolOpt("FJ_NOGROUPS", "Drop supplementary groups", True,
             "Game runs without docker/input/libvirt/wheel... group membership (--nogroups). "
-            "Firejail ignores this on NVIDIA systems.", "isolation"),
+            "With an NVIDIA driver firejail says it ignores this, but it still drops groups like docker, wheel and libvirt and keeps only groups that own device files (lp, input). The sandbox check reports that as degraded. Keep 'Hide raw input devices' on to make the leftover input group harmless.", "isolation"),
     BoolOpt("FJ_PRIVATE_DEV", "Minimal /dev", True,
             "Only a small set of device nodes instead of the host's /dev (--private-dev).", "isolation"),
     BoolOpt("FJ_NOINPUT", "Hide raw input devices", True,
@@ -65,6 +65,11 @@ BOOL_OPTS: list[BoolOpt] = [
     BoolOpt("FJ_BLOCK_MEDIA", "Hide other drives", True,
             "Hides /media, /run/media and /mnt (USB sticks and other mounted disks). "
             "Skipped for any of them that contains the game, umu data or a whitelisted path.", "isolation"),
+    BoolOpt("FJ_UMU_RO", "Read-only umu data", False,
+            "Mounts the shared umu data folder (_umu-data: the Steam runtime and umu's files) read-only for the game run, "
+            "so a game can't plant anything in it for the next game to run. Setup and updates (install.sh, the prefix "
+            "bootstrap) still write to it. Wine/Proton games only. If a game fails with 'Read-only file system', turn it off.",
+            "isolation"),
     BoolOpt("FJ_GAME_RO", "Read-only game folder", False,
             "Mounts game/ read-only so a game can't patch its own files or leave payloads between runs. "
             "Wine saves go to the prefix, but native games that save inside game/ will fail to save.", "isolation"),
@@ -73,9 +78,19 @@ BOOL_OPTS: list[BoolOpt] = [
     BoolOpt("FJ_NOU2F", "Block U2F / security keys", False, "No security keys (--nou2f)", "devices"),
     BoolOpt("FJ_NOTV", "Block TV / DVB devices", False, "No TV/DVB devices (--notv)", "devices"),
     BoolOpt("FJ_NODVD", "Block optical drives", False, "No optical drives (--nodvd)", "devices"),
+    BoolOpt("FJ_NO_GPU", "No GPU access (software rendering)", False,
+            "Hides the graphics card from the game (--no3d) and makes it render on the CPU, so the GPU driver is not "
+            "reachable from the game. WARNING: 3D games run very slowly, and some will not start at all. Fine for 2D and "
+            "low-end games. It does not change how groups are dropped.",
+            "devices"),
     BoolOpt("PRESCAN", "Pre-launch scan", True,
             "Before the sandbox starts: ClamAV, out-of-date signature check and static checks for packed or "
             "disguised programs. A bad result refuses the launch (PRESCAN=0 turns it off).",
+            "monitoring"),
+    BoolOpt("PRESCAN_ALLOW", "Trusted: scan logs but never blocks the launch", False,
+            "Off (normal): a bad pre-launch result refuses the launch. On: the scan still runs and everything is "
+            "logged, but the launch goes ahead (PRESCAN_ALLOW=1). For software you know is safe and the scanners "
+            "keep flagging (false positives). The sandbox itself stays on. This one is weaker when ticked.",
             "monitoring"),
     BoolOpt("CLAM_SCAN", "ClamAV scan after each run", True,
             "Scans what the run changed with clamscan (CLAM_SCAN=0 turns it off). "
@@ -100,6 +115,17 @@ BOOL_OPTS: list[BoolOpt] = [
             "limit) to the game's score and the game keeps running. The next launch is refused until the "
             "log is reviewed and logs/.run-score deleted. Proton's own files are never counted.",
             "monitoring"),
+    BoolOpt("BAIT", "Decoy files (catch stealers)", True,
+            "Plants fake browser logins, wallets, SSH and cloud keys, Discord/Telegram/Steam sessions and a "
+            "passwords file where the game can see them, and watches them. Nothing legitimate opens them, so the "
+            "first touch is an ALERT (BAIT=0 turns it off). Nothing real is ever copied. The live watch needs the "
+            "inotify-tools package; the after-run check works without it.",
+            "monitoring"),
+    BoolOpt("BAIT_KILL", "A decoy alert stops the sandbox", True,
+            "On: touching a decoy kills the sandbox like any other alert. Off: it is logged and the game keeps "
+            "running, to see what else the program does (BAIT_KILL=0). To make only some decoy groups warn instead "
+            "of kill (game launchers are the usual ones), use \"Decoy groups that only warn\" just below.",
+            "monitoring"),
 ]
 BOOL_BY_KEY = {o.key: o for o in BOOL_OPTS}
 
@@ -111,24 +137,74 @@ ADVANCED_KEYS = ("FJ_MACHINE_ID", "FJ_RESTRICT_NS", "FJ_NOROOT", "FJ_PRIVATE_DEV
 PRESET_FLOOR = ("FJ_PRIVATE_HOME", "FJ_PRIVATE_TMP", "FJ_NONEWPRIVS", "FJ_CAPS_DROP", "FJ_NODBUS", "FJ_SECCOMP",
                 "FJ_MACHINE_ID", "FJ_BLOCK_SOCKETS", "FJ_NOGROUPS", "FJ_PRIVATE_DEV", "FJ_BLOCK_MEDIA",
                 "FJ_IPC_NS", "FJ_PROTOCOL",
-                "CLAM_SCAN", "YARA_SCAN", "CAPA_SCAN", "MONITOR_KILL", "PRESCAN")
+                "MONITOR_KILL")
+# The scans: the pre-launch check and the ClamAV / YARA / capa file scanners (before and after a run). On in every
+# preset except Trusted, which turns every one of them off.
+SCANNER_KEYS = ("PRESCAN", "CLAM_SCAN", "YARA_SCAN", "CAPA_SCAN")
+TRUSTED_SCANNERS_OFF = SCANNER_KEYS
 _STRICT = {o.key: True for o in BOOL_OPTS}
-_STRICT.update({"FJ_NET": False, "FJ_NET_OPEN": False, "FJ_NET_LEARN": False})
-_BALANCED = {**_STRICT, "FJ_GAME_RO": False, "FJ_RESTRICT_NS": False, "FJ_NOSOUND": False, "FJ_MEMFD": False, "FJ_MDWX": False}
+_STRICT.update({"FJ_NET": False, "FJ_NET_OPEN": False, "FJ_NET_LEARN": False, "PRESCAN_ALLOW": False})
+_BALANCED = {**_STRICT, "FJ_NO_GPU": False, "FJ_UMU_RO": False, "FJ_GAME_RO": False, "FJ_RESTRICT_NS": False, "FJ_NOSOUND": False, "FJ_MEMFD": False, "FJ_MDWX": False}
 _COMPAT = {**_BALANCED, "FJ_NOINPUT": False, "FJ_NOROOT": False, "FJ_NET": True}
-PRESETS: dict[str, dict[str, bool]] = {"Strict": _STRICT, "Balanced": _BALANCED, "Compatibility": _COMPAT}
+# Trusted: for software you know is safe, for example games added through Lutris, so that nothing interrupts it. No
+# scanning at all: the pre-launch check and ClamAV, YARA and capa (before and after a run) are off, and so is Xephyr.
+# Everything that confines or watches the game while it runs stays: the sandbox (the floor), the live monitor (live
+# watch) and its kill switch (MONITOR_KILL: an alert while the game runs still stops it). It depends on the game:
+# Windows games get Balanced; Linux (native) games get Strict, but with the GPU and a writable game folder (saves).
+# PRESCAN_ALLOW means nothing with the pre-launch check off, so it stays unticked. PRESETS["Trusted"] is the Windows
+# set; use preset_for() to get the one for a game.
+_TRUSTED_SCANNERS = {k: k not in TRUSTED_SCANNERS_OFF for k in SCANNER_KEYS}
+_TRUSTED = {**_BALANCED, "FJ_XEPHYR": False, **_TRUSTED_SCANNERS}
+_TRUSTED_NATIVE = {**_STRICT, "FJ_XEPHYR": False, "FJ_NO_GPU": False, "FJ_GAME_RO": False, **_TRUSTED_SCANNERS}
+PRESETS: dict[str, dict[str, bool]] = {"Strict": _STRICT, "Balanced": _BALANCED, "Compatibility": _COMPAT, "Trusted": _TRUSTED}
+
+
+def preset_for(name: str, runner: str = "wine") -> dict[str, bool] | None:
+    """The box states a preset means for a "wine" or "native" game (only Trusted differs)."""
+    if name == "Trusted" and runner == "native":
+        return _TRUSTED_NATIVE
+    return PRESETS.get(name)
+
+
 PRESET_NOTES = {
     "Strict": "Everything on, no network. Wine and Proton games usually need Balanced.",
-    "Balanced": "Read-only game folder, audio blocking, namespace restriction, memfd blocking and write+execute denial are off. Works for most games.",
+    "Balanced": "Read-only game folder, read-only umu data, audio blocking, namespace restriction, memfd blocking and write+execute denial are off. Works for most games.",
     "Compatibility": "Balanced, plus gamepads and a filtered network connection (pick an interface in Network).",
+    "Trusted": "For software you know is safe, so nothing interrupts it: no pre-launch check, no ClamAV, YARA or capa (so no scan after a run either), and no Xephyr. "
+               "Windows games get Balanced. Linux games get Strict plus the GPU and a writable game folder for saves. "
+               "The sandbox and the live monitor stay on: an alert while the game runs still stops it.",
 }
 
 
-def preset_match(states: dict[str, bool | None]) -> str:
-    """Name of the preset the given box states equal, else \"Custom\". None = games differ."""
-    for name, want in PRESETS.items():
-        if all(states.get(k) is v for k, v in want.items()):
-            return name
+# ptrace and cross-process memory access are blocked through the "Extra blocked syscalls" setting
+# (FJ_SECCOMP_EXTRA, Limits and extra options). Strict (and Trusted for a Linux game, which is Strict-based) puts
+# these three in it; the other presets take them out again, because anti-cheat and some Wine programs need them.
+PTRACE_SYSCALLS = ("ptrace", "process_vm_readv", "process_vm_writev")
+
+
+def preset_blocks_ptrace(name: str, runner: str = "wine") -> bool:
+    return name == "Strict" or (name == "Trusted" and runner == "native")
+
+
+def preset_extra_syscalls(name: str, runner: str, current: str) -> str:
+    """The FJ_SECCOMP_EXTRA value a preset means, from the current one: the other syscalls the person listed are
+    kept, the ptrace trio is added (Strict) or removed (the other presets)."""
+    rest = [p.strip() for p in (current or "").split(",") if p.strip() and p.strip() not in PTRACE_SYSCALLS]
+    return ",".join(rest + (list(PTRACE_SYSCALLS) if preset_blocks_ptrace(name, runner) else []))
+
+
+def preset_match(states: dict[str, bool | None], runner: str | None = None, extra: str | None = None) -> str:
+    """Name of the preset the given box states equal, else "Custom". None = games differ.
+    runner: "wine" or "native" for the selected game(s); None when they are mixed (then Trusted matches either set).
+    extra: the FJ_SECCOMP_EXTRA text. When given, a preset that blocks ptrace (Strict) only matches if the three
+    syscalls are in it; None skips that check."""
+    have = {p.strip() for p in (extra or "").split(",")}
+    for name in PRESETS:
+        for r in ((runner,) if runner else ("wine", "native")):
+            want = preset_for(name, r)
+            if all(states.get(k) is v for k, v in want.items()) \
+                    and (extra is None or not preset_blocks_ptrace(name, r) or set(PTRACE_SYSCALLS) <= have):
+                return name
     return "Custom"
 
 
@@ -157,18 +233,23 @@ PLAIN = {
     "FJ_MEMFD": "The game can't create anonymous in-memory files, which is how payloads run without touching disk. Many Wine and Proton games need this off.",
     "FJ_MDWX": "Memory can't be both writable and executable, so a program can't write code into memory and run it. Wine, Proton and anything with a JIT need this off.",
     "FJ_PROTOCOL": "The game can only open ordinary sockets (unix, internet, netlink), not the unusual kinds exploits have used.",
+    "FJ_UMU_RO": "The shared umu runtime folder can't be changed while the game runs, so one game can't tamper with what the next one starts from.",
     "FJ_GAME_RO": "The game folder can't be changed, so a game can't patch itself. Games that save inside it will fail to save.",
     "FJ_NOSOUND": "No sound in the game.",
     "FJ_NOVIDEO": "The game can't use webcams.",
     "FJ_NOU2F": "The game can't talk to security keys.",
     "FJ_NOTV": "The game can't use TV tuner devices.",
     "FJ_NODVD": "The game can't use optical drives.",
+    "FJ_NO_GPU": "The game can't use your graphics card and draws on the CPU instead, so it runs much slower.",
     "PRESCAN": "Checks the game's files before it starts and refuses to launch it if they look like malware.",
+    "PRESCAN_ALLOW": "The pre-launch scan still runs and logs, but a flagged file no longer stops the game from starting. Only for software you trust.",
     "CLAM_SCAN": "Scans the files the game changed with ClamAV after each run.",
     "YARA_SCAN": "Checks the game's files against the bundled YARA rules before it starts and after each run.",
     "CAPA_SCAN": "Runs capa on the game's programs before it starts and flags persistence and keylogging behaviour.",
     "MONITOR_KILL": "Stops the game as soon as the monitor raises an alert.",
     "MONITOR_SYS32_SCORE": "Unlisted system32 changes add points to the game's score instead of stopping the game.",
+    "BAIT": "Plants fake passwords, wallets and keys for malware to grab, and raises an alert when anything touches them.",
+    "BAIT_KILL": "Stops the game as soon as something touches a decoy file.",
     "FJ_NET": "Gives the game a network connection behind a default-deny filter.",
     "FJ_NET_OPEN": "Removes all network filtering. The game can reach anything you can.",
     "FJ_NET_DNS": "Lets the game look up host names.",
@@ -188,13 +269,14 @@ NET_BOOLS: dict[str, bool] = {
 ALL_BOOLS: dict[str, bool] = {**{o.key: o.default for o in BOOL_OPTS}, **NET_BOOLS}
 SCAN_LIMIT_KEYS = ("YARA_TIMEOUT", "YARA_MAX_FILESIZE_MB", "CAPA_TIMEOUT", "CAPA_MAX_MB")   # empty = the config.sh / built-in value
 TEXT_KEYS = {"FJ_NET_IFACE": "", "FJ_XEPHYR_SIZE": "", "FJ_TASKS_MAX": "", "FJ_MEMORY_MAX": "", "FJ_SECCOMP_EXTRA": "",
-             **{k: "" for k in SCAN_LIMIT_KEYS}}
+             "BAIT_WARN": "", **{k: "" for k in SCAN_LIMIT_KEYS}}
 TEXT_HINTS = {
     "FJ_NET_IFACE": "e.g. enp5s0 or br0",
     "FJ_XEPHYR_SIZE": "WIDTHxHEIGHT",
     "FJ_TASKS_MAX": "empty = no limit, e.g. 4096",
     "FJ_MEMORY_MAX": "empty = no limit, e.g. 8G",
     "FJ_SECCOMP_EXTRA": "extra syscalls, comma separated",
+    "BAIT_WARN": "empty = every decoy group stops the sandbox",
     "YARA_TIMEOUT": "empty = 300 s for the whole scan",
     "YARA_MAX_FILESIZE_MB": "empty = 200 MB",
     "CAPA_TIMEOUT": "empty = 120 s per file",
@@ -286,6 +368,12 @@ class Game:
     path: Path
     conf: dict[str, list[str]] = field(default_factory=dict)
     has_launcher: bool = False
+    label: str = ""              # display name from <game>/display-name; the folder `name` stays the identity
+
+    @property
+    def title(self) -> str:
+        """What the list shows: the display name if there is one, else the folder name."""
+        return self.label or self.name
 
     @property
     def exe(self) -> str:
@@ -342,8 +430,52 @@ def scan_games(qroot: Path) -> list[Game]:
             continue
         if not (d / "game").is_dir():       # same test _launch-core.sh uses
             continue
-        games.append(Game(d.name, d, parse_kv(d / "game.conf"), (d / "launch-quarantine.sh").exists()))
+        games.append(Game(d.name, d, parse_kv(d / "game.conf"), (d / "launch-quarantine.sh").exists(),
+                          read_title(d)))
     return games
+
+
+# Display names. Renaming only changes what the list shows: the folder, launcher, Wine prefix, logs and the
+# Lutris entry keep the folder name, because scripts and run records find the game by it. The name lives in
+# its own one-line file (not game.conf, which shell scripts read).
+TITLE_FILE = "display-name"
+MAX_TITLE = 60
+
+
+def clean_title(text: str) -> str:
+    """One line, no control characters, single spaces, at most MAX_TITLE characters."""
+    t = "".join(" " if ch.isspace() else ch for ch in str(text) if ch.isprintable() or ch.isspace())
+    return " ".join(t.split())[:MAX_TITLE].strip()
+
+
+def read_title(gamedir: Path) -> str:
+    p = Path(gamedir) / TITLE_FILE
+    try:
+        if p.is_symlink() or not p.is_file():
+            return ""
+        with open(p, "rb") as f:
+            raw = f.read(1024)
+    except OSError:
+        return ""
+    t = clean_title(raw.decode("utf-8", "replace").split("\n", 1)[0])
+    return "" if t == Path(gamedir).name else t
+
+
+def write_title(gamedir: Path, text: str) -> str:
+    """Set the display name; empty (or the folder name itself) removes it. -> the name now in effect, '' if none."""
+    gamedir = Path(gamedir)
+    t = clean_title(text)
+    p = gamedir / TITLE_FILE
+    if not t or t == gamedir.name:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        return ""
+    tmp = gamedir / f".{TITLE_FILE}.tmp"
+    tmp.write_text(t + "\n", encoding="utf-8")
+    os.replace(tmp, p)                      # replaces a symlink with a file instead of writing through it
+    return t
 
 
 # paths
@@ -550,6 +682,41 @@ def count_alerts(text: str) -> tuple[int, int]:
     if alerts:
         n = max(n, 1)
     return n, sum(1 for ln in lines if "[WARN]" in ln)
+
+
+_RUN_LOG = re.compile(r"alerts-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d\.log")
+
+
+def run_logs(game_path: Path | str) -> list[Path]:
+    """A game's run alert logs (alerts-YYYYMMDD-HHMMSS.log), newest first. Scan-only logs (…-scan.log, …-yara.log)
+    are not runs and are left out; they are used only when a game has no run log at all."""
+    logs = Path(game_path) / "logs"
+    try:
+        every = sorted(logs.glob("alerts-*.log"), reverse=True)
+    except OSError:
+        return []
+    return [p for p in every if _RUN_LOG.fullmatch(p.name)] or every
+
+
+def run_label(path: Path) -> str:
+    """One line for the Report tab's run picker: "2026-12-06 18:24  ·  2 alerts, 1 warning" (or "clean"). Only the end of
+    the log is read, so a long run does not slow the list down."""
+    m = _RUN_LOG.fullmatch(path.name)
+    when = f"{m.group(1)}-{m.group(2)}-{m.group(3)} {m.group(4)}:{m.group(5)}" if m else path.name
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            f.seek(max(0, size - 262144))
+            a, w = count_alerts(f.read().decode("utf-8", "replace"))
+    except OSError:
+        return when
+    if a:
+        what = f"{a} alert{'s' if a != 1 else ''}" + (f", {w} warning{'s' if w != 1 else ''}" if w else "")
+    elif w:
+        what = f"{w} warning{'s' if w != 1 else ''}"
+    else:
+        what = "clean"
+    return f"{when}  ·  {what}"
 
 
 # live scan progress (written by wq-prescan.sh / wq-yara.sh through wq_progress in config.sh)
@@ -1060,6 +1227,15 @@ def valid_syscalls(s: str) -> bool:
     return bool(_SYSCALLS.fullmatch(s))
 
 
+BAIT_GROUPS = ("browser", "wallet", "chat", "games", "dev", "keyring", "docs")     # the decoy groups lib-bait.sh plants
+
+
+def valid_bait_groups(s: str) -> bool:
+    """BAIT_WARN: decoy group names separated by commas (spaces are fine, the launcher ignores them)."""
+    names = [n.strip() for n in s.split(",")]
+    return bool(s.strip()) and all(n in BAIT_GROUPS for n in names)
+
+
 # scan limits (YARA_TIMEOUT & co). wq-yara.sh / wq-prescan.sh re-check them and fall back to the default.
 _SCAN_NUM = re.compile(r"[0-9]{1,7}")
 
@@ -1523,3 +1699,226 @@ def human_size(n: float) -> str:
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} TB"
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Adding a game: what to tell the person before, during and after
+# ---------------------------------------------------------------------------------------------------------
+_GIB = 1024 ** 3
+_ARCHIVE_EXPAND = {".zip": 2.0, ".rar": 2.0, ".7z": 2.5, ".tar": 1.0, ".gz": 2.0, ".tgz": 2.0, ".xz": 2.5,
+                   ".txz": 2.5, ".bz2": 2.0, ".tbz2": 2.0, ".iso": 1.0}
+
+
+@dataclass
+class SpacePlan:
+    """How much room adding a source needs. `need` is exact for a folder or a single file and a guess for
+    an archive (they unpack to more than their own size), so only an exact `need` can drive a percent bar."""
+    need: int = 0
+    exact: bool = False
+    truncated: bool = False      # the folder had too many entries to count them all, so `need` is a lower bound
+    free: int = 0
+    warning: str = ""
+
+
+def plan_space(source: Path | str, qroot: Path | str) -> SpacePlan:
+    """Before anything is copied: will it fit? Counts a folder, so call it from a worker thread.
+    Never raises; a source it cannot size gives an empty plan with no warning."""
+    plan = SpacePlan()
+    try:
+        plan.free = shutil.disk_usage(str(qroot)).free
+        src = Path(source).expanduser()
+        if src.is_dir():
+            plan.need, plan.truncated = dir_size(src, max_entries=400_000)
+            plan.exact = True
+        elif src.is_file():
+            size = src.stat().st_size
+            low = src.name.lower()
+            factor = 1.0
+            for suf, f in _ARCHIVE_EXPAND.items():
+                if low.endswith(suf):
+                    factor = f
+                    break
+            plan.need = int(size * factor)
+            plan.exact = factor == 1.0
+        else:
+            return plan
+    except OSError:
+        return plan
+
+    free, need = plan.free, plan.need
+    more = "at least " if plan.truncated else ""
+    if plan.exact and need > 0 and free < need:
+        plan.warning = (f"Not enough room: this is {more}{human_size(need)} and the drive holding your games has "
+                        f"{human_size(free)} free. Free up space first, or the copy will fail partway.")
+    elif not plan.exact and need > 0 and free < need:
+        plan.warning = (f"This archive will probably unpack to about {human_size(need)} and the drive has "
+                        f"{human_size(free)} free. It may run out of space; free some up first.")
+    elif need > 0 and free - need < 2 * _GIB:
+        plan.warning = (f"This will leave only {human_size(max(0, free - need))} free on the drive holding your games. "
+                        f"Unpacking stops on its own below 2 GB free.")
+    elif free < 2 * _GIB:
+        plan.warning = f"The drive holding your games has only {human_size(free)} free."
+    return plan
+
+
+def setup_stage(line: str, current: str = "") -> str:
+    """The step new-quarantine.sh / new-native.sh is on, in plain words, from the latest line it printed.
+    Lines that say nothing about the step leave `current` as it was."""
+    low = line.strip().lower()
+    if low.startswith("bootstrapping umu"):
+        return "Preparing the Windows runtime (first time only)"
+    if low.startswith("setting up"):
+        return "Copying or unpacking"
+    if low.startswith(("scanning for .exe", "looking for something")):
+        return "Looking for the start file"
+    if low.startswith(("found", "multiple candidates", "no .exe", "nothing found")):
+        return "Finishing up"
+    if "clamav" in low or low.startswith(("scanning", "=== scan")):
+        return "Scanning with ClamAV"
+    return current or "Working"
+
+
+def setup_progress_text(stage: str, elapsed: float, written: int = 0, total: int = 0, truncated: bool = False) -> str:
+    """One line under the progress bar while a game is being added, e.g.
+    'Copying or unpacking · 3.2 GB of 12.0 GB · 1:20'."""
+    parts = [stage or "Working"]
+    if written > 0:
+        w = human_size(written) + ("+" if truncated else "")
+        parts.append(f"{w} of {human_size(total)}" if total > 0 else f"{w} written")
+    parts.append(_fmt_secs(elapsed))
+    return " · ".join(parts)
+
+
+def setup_permille(written: int, total: int) -> int:
+    """Bar position 0..990 for a copy of known size. It never reaches 1000: the scan still follows."""
+    if total <= 0:
+        return 0
+    return max(0, min(990, int(written * 1000 / total)))
+
+
+_SETUP_FAILURES = [
+    # (test on the lower-cased log, headline, advice). The first match wins, so specific rules come first.
+    (lambda t, c: "unpacking stopped:" in t or c == 98, None,
+     "If you know this archive really is that large, raise WQ_EXTRACT_MAX_GB in config.local.sh. Otherwise it is "
+     "probably a decompression bomb: delete it. Nothing was kept."),
+    (lambda t, c: "no space left on device" in t or "disk quota exceeded" in t,
+     "The drive ran out of space while adding this game.",
+     "Free up space on the drive that holds wine-quarantine and try again. Nothing was kept."),
+    (lambda t, c: "not loading" in t and "config.local.sh" in t,
+     "config.local.sh was not loaded because other users could change it.",
+     "It runs as code, so only you may own and write it. In a terminal: chown \"$USER\" config.local.sh && chmod go-w config.local.sh"),
+    (lambda t, c: "cannot set up the sandbox for unpacking" in t or c == 97,
+     "The sandbox that unpacks archives would not start, so nothing was unpacked.",
+     "firejail may be missing or blocked. Run ./wq --doctor in a terminal to see which."),
+    (lambda t, c: "sandbox dependencies missing" in t,
+     "Something the sandbox needs is missing or out of date.",
+     "Run ./install.sh to fix it, or ./wq --doctor to see exactly what."),
+    (lambda t, c: "already exists" in t,
+     "A game with that name already exists.", "Pick another name, or remove the old one first."),
+    (lambda t, c: "invalid game name" in t,
+     "That name is not allowed.", "Avoid slashes, and do not start the name with _ . or -."),
+    (lambda t, c: "source" in t and "not found" in t,
+     "The source file or folder is gone.", "It may have been moved or deleted since you picked it."),
+    (lambda t, c: "is required for this archive" in t or "needs unzip or 7z" in t or "needs 7z" in t or "neither is installed" in t,
+     "The tool that unpacks this kind of file is not installed.",
+     "Install p7zip (7z), unzip or unrar from your package manager, then try again."),
+    (lambda t, c: "could not unpack" in t or "unzip failed" in t or "unzip could not unpack" in t,
+     "The archive could not be unpacked.",
+     "It may be damaged, password-protected or use a newer format. Try downloading it again, or unpacking it "
+     "yourself and adding the folder."),
+    (lambda t, c: "permission denied" in t,
+     "A file or folder could not be written.", "Check that you own the wine-quarantine folder: sudo chown -R \"$USER\" <that folder>."),
+]
+
+
+def explain_setup_failure(code: int, log: str) -> tuple[str, str]:
+    """(what went wrong, what to do) for a failed new-quarantine.sh / new-native.sh run, from its exit code and
+    everything it printed. Always returns something readable; the raw log stays in the dialog."""
+    text = strip_ansi(log or "")
+    low = text.lower()
+    for test, headline, advice in _SETUP_FAILURES:
+        try:
+            hit = test(low, code)
+        except Exception:
+            hit = False
+        if not hit:
+            continue
+        if headline is None:                     # the guard names its own reason
+            m = re.search(r"unpacking stopped: (.+?)\.?\s*$", text, re.M)
+            reason = m.group(1) if m else "it wrote more than it should"
+            headline = f"Unpacking was stopped: {reason}."
+        return headline, advice
+    for line in reversed(text.splitlines()):     # an Error: line from the script is better than nothing
+        s = line.strip()
+        if s.lower().startswith(("error:", "fatal:")):
+            return s.split(":", 1)[1].strip().rstrip(".") + ".", "The log above has the details. ./wq --doctor in a terminal checks your setup."
+    return (f"Setup failed (exit code {code}).",
+            "The log above has the details. ./wq --doctor in a terminal checks your setup.")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# A launch that dies at once: say why
+# ---------------------------------------------------------------------------------------------------------
+_LAUNCH_FAILURES = [
+    # (test on the lower-cased output, headline or a callable(text, low) -> headline, advice). First match wins.
+    (lambda t: "not loading" in t and "config.local.sh" in t,
+     "config.local.sh was refused because other users could change it.",
+     "It runs as code outside the sandbox, so only you may own and write it. In a terminal: "
+     "chown \"$USER\" config.local.sh && chmod go-w config.local.sh"),
+    (lambda t: "sandbox dependencies missing" in t,
+     lambda text, low: "The sandbox cannot start: " + (
+         "; ".join(m.strip() for m in re.findall(r"^\s+-\s+(.+)$", text, re.M))[:300] or "a dependency is missing") + ".",
+     "Run ./install.sh to fix it, or ./wq --doctor in a terminal to see everything at once."),
+    (lambda t: "firejail failed to start" in t,
+     "firejail could not start the sandbox.",
+     "Run ./wq --doctor in a terminal. Common causes: firejail is not installed or lost its setuid bit, or "
+     "AppArmor blocks it (Ubuntu 24.04 and newer)."),
+    (lambda t: "firejail refused these options" in t,
+     "firejail rejected one of the protection settings.",
+     "Your firejail version does not support an option this game uses. The Console tab lists which; "
+     "turn that setting off or update firejail."),
+    (lambda t: "no proton build found" in t,
+     "No Proton build was found.", "Run ./install.sh, which can download GE-Proton for you."),
+    (lambda t: "bootstrap did not create the prefix" in t,
+     "Wine could not create its prefix on the first launch.",
+     "The last lines of logs/bootstrap.log in the game's folder say why. Missing runtime files are the usual cause: "
+     "run ./install.sh again."),
+    (lambda t: "set exe= in" in t or "no exe= line" in t or "bad exe path" in t,
+     "This game has no start file set.", "Choose one with Add > Set executable…"),
+    (lambda t: "symlink that points outside" in t or "resolves outside" in t,
+     "The start file points outside the game folder, so it was refused.",
+     "Choose a real file inside the game with Add > Set executable…"),
+    (lambda t: "exe not found" in t or "error: not found:" in t,
+     "The start file is missing.", "It may have been deleted or moved. Choose another with Add > Set executable…"),
+    (lambda t: "is not a native game" in t or "programs are for wine games" in t,
+     "This game is the other type (Windows vs native Linux).", "Re-add it with the right type under Add > New game…"),
+    (lambda t: "no such game" in t,
+     "The game's folder is gone.", "Remove it from the list and add it again."),
+    (lambda t: "wq-ui profile not loaded" in t,
+     "The app's protection profile was not installed.", "In a terminal: python3 wq-ui/integrate.py"),
+    (lambda t: re.search(r"fatal: \S+ is not installed", t) is not None,
+     lambda text, low: "A program the launcher needs is not installed: "
+                       + (re.search(r"FATAL: (\S+) is not installed", text, re.I).group(1)) + ".",
+     "Install it from your package manager. ./wq --doctor lists everything that is missing."),
+]
+
+
+def explain_launch_failure(code: int, output: str) -> tuple[str, str] | None:
+    """(what went wrong, what to do) when a launch ended with an error right away, from the launcher's own
+    output. None when the output holds nothing recognisable: then it is the game that failed, not the launcher,
+    and the console has the story."""
+    text = strip_ansi(output or "")
+    low = text.lower()
+    if not low.strip():
+        if code == 127:                          # the process never started
+            return ("The launcher could not be started.",
+                    "Its launch-quarantine.sh may be missing or not executable. Re-create the game with Add > New game…")
+        return None
+    for test, headline, advice in _LAUNCH_FAILURES:
+        try:
+            if not test(low):
+                continue
+            return (headline(text, low) if callable(headline) else headline), advice
+        except Exception:
+            continue
+    return None

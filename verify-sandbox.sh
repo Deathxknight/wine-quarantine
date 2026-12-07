@@ -405,6 +405,15 @@ done
 if [ "$MODE" != native ]; then
   [ -d "$UMU_DATA" ] && pass "UMU_DATA visible ($UMU_DATA)" \
                      || fail "UMU_DATA not visible ($UMU_DATA)"
+  # FJ_UMU_RO: the launcher asked for the shared umu data to be read-only for this run
+  if [ "${QVERIFY_UMU_RO:-0}" = 1 ] && [ -d "$UMU_DATA" ]; then
+    if touch "$UMU_DATA/.verify-write-probe" 2>/dev/null; then
+      rm -f "$UMU_DATA/.verify-write-probe"
+      fail "UMU_DATA is writable but the profile asked for read-only (FJ_UMU_RO)"
+    else
+      pass "UMU_DATA is read-only (FJ_UMU_RO)"
+    fi
+  fi
 fi
 
 # the game must not be able to see its own config, logs or snapshots
@@ -452,10 +461,17 @@ else
   if [ -z "${EXTRA_GROUPS// /}" ]; then
     pass "no supplementary groups (--nogroups in effect)"
   elif [ "${QVERIFY_NOGROUPS_STRICT:-${WQ_NOGROUPS_STRICT:-1}}" = 1 ]; then
-    fail "--nogroups is requested but not in effect: still a member of:$EXTRA_GROUPS (firejail ignores it on NVIDIA systems; turn off 'Drop supplementary groups' for this game to accept that)"
-  else
+    if [ "${QVERIFY_NO3D:-0}" = 1 ]; then
+      fail "--nogroups is requested but not in effect: still a member of:$EXTRA_GROUPS (this firejail kept them: turn off 'Drop supplementary groups' for this game to accept that)"
+    else
+      fail "--nogroups is requested but not in effect: still a member of:$EXTRA_GROUPS (firejail ignores it on NVIDIA systems; turn off 'Drop supplementary groups' for this game to accept that)"
+    fi
+  elif [ "${QVERIFY_NOGROUPS_STRICT:-${WQ_NOGROUPS_STRICT:-1}}" != 0 ] || \
+       ! grep -qwE 'docker|podman|lxd|libvirt|disk|root|sudo|wheel|adm|shadow' <<<"$EXTRA_GROUPS"; then
     DEGRADED=$((DEGRADED+1))
     echo "[SANDBOX-VERIFY] DEGRADED: --nogroups is requested but not in effect: still a member of:$EXTRA_GROUPS" >&2
+  else
+    fail "--nogroups is not in effect and you are in a privileged group:$EXTRA_GROUPS (firejail cannot drop it here: leave that group on the host, or turn off 'Drop supplementary groups' for this game)"
   fi
 fi
 

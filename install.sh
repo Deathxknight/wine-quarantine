@@ -54,10 +54,10 @@ esac
 
 # 2. packages
 echo; echo "Packages"
-UMU_PKG=""
-if   command -v pacman >/dev/null; then PM="sudo pacman -S --needed"; PY=python;  QT=pyside6;                 EXTRA_7Z=p7zip;       UMU_PKG=umu-launcher
-elif command -v apt    >/dev/null; then PM="sudo apt install";        PY=python3; QT=python3-pyside6.qtwidgets; EXTRA_7Z=p7zip-full
-elif command -v dnf    >/dev/null; then PM="sudo dnf install";        PY=python3; QT=python3-pyside6;         EXTRA_7Z=p7zip;       UMU_PKG=umu-launcher
+UMU_PKG=""; QTWEB=""; PIPX_PKG=pipx
+if   command -v pacman >/dev/null; then PM="sudo pacman -S --needed"; PY=python;  QT=pyside6;                 EXTRA_7Z=p7zip;       UMU_PKG=umu-launcher; QTWEB=qt6-webengine; PIPX_PKG=python-pipx
+elif command -v apt    >/dev/null; then PM="sudo apt install";        PY=python3; QT=python3-pyside6.qtwidgets; EXTRA_7Z=p7zip-full;                       QTWEB=python3-pyside6.qtwebenginewidgets
+elif command -v dnf    >/dev/null; then PM="sudo dnf install";        PY=python3; QT=python3-pyside6;         EXTRA_7Z=p7zip;       UMU_PKG=umu-launcher; QTWEB=qt6-qtwebengine
 else PM=""; fi
 
 missing=()
@@ -80,6 +80,26 @@ command -v Xephyr >/dev/null && ok "Xephyr (optional)" || warn "Xephyr missing (
 if command -v clamscan >/dev/null; then ok "clamscan (optional, scans games on add and after runs)"
 else warn "clamscan missing (optional: scans games on add and after runs)"; missing+=("clamav"); fi
 if python3 -c 'import PySide6.QtWidgets' 2>/dev/null; then ok "PySide6"; else bad "PySide6 missing (needed for the UI)"; missing+=("${QT:-PySide6}"); fi
+# Qt WebEngine shows the run report inside the window (Report tab). Without it the report opens in your browser instead.
+if python3 -c 'import PySide6.QtWebEngineWidgets' 2>/dev/null; then ok "Qt WebEngine (Report tab)"
+else
+  warn "Qt WebEngine for PySide6 missing (the Report tab falls back to your browser)"
+  [ -n "$QTWEB" ] && missing+=("$QTWEB")
+fi
+# YARA scans a game's files against the bundled rules before launch and after a run (needs yara and yarac)
+if command -v yara >/dev/null && command -v yarac >/dev/null; then ok "yara (scans files against the bundled rules)"
+else warn "yara missing (the YARA scan is skipped without it)"; missing+=("yara"); fi
+# capa reports what a program can do (Detect It Easy-style behaviour scan). Packaged on Arch; elsewhere it comes from pipx.
+CAPA_VIA_PIPX=0
+if command -v capa >/dev/null; then ok "capa (behaviour scan)"
+else
+  warn "capa missing (the capa behaviour scan is skipped without it)"
+  if command -v pacman >/dev/null && pacman -Si capa >/dev/null 2>&1; then missing+=("capa")
+  else
+    CAPA_VIA_PIPX=1
+    command -v pipx >/dev/null 2>&1 || { [ -n "$PM" ] && missing+=("$PIPX_PKG"); }
+  fi
+fi
 
 if [ "${#missing[@]}" -gt 0 ]; then
   echo
@@ -102,8 +122,20 @@ fi
 
 # YARA and capa use the rule sets bundled under third_party/. Both are optional: without the
 # program the check is skipped with a note in the run log.
-command -v yara >/dev/null && command -v yarac >/dev/null || warn "yara is not installed: the YARA scan will be skipped (package 'yara')"
-command -v capa >/dev/null || warn "capa is not installed: the capa behaviour scan will be skipped (github.com/mandiant/capa, or: pip install flare-capa)"
+# capa is not in every distro's repositories: install it with pipx (it keeps capa out of the system Python)
+if [ "$CAPA_VIA_PIPX" = 1 ] && ! command -v capa >/dev/null 2>&1; then
+  if command -v pipx >/dev/null 2>&1; then
+    if ask "  Install capa now with 'pipx install flare-capa'?"; then
+      if pipx install flare-capa; then
+        ok "capa installed"
+        case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) warn "$HOME/.local/bin is not in your PATH: run 'pipx ensurepath', then log in again" ;; esac
+      else bad "pipx could not install flare-capa"; fi
+    else echo "    Later:  pipx install flare-capa"; fi
+  else
+    echo "    capa: install pipx, then  pipx install flare-capa   (or a release binary: github.com/mandiant/capa/releases)"
+  fi
+fi
+command -v yara >/dev/null && command -v yarac >/dev/null || echo "    yara is still missing: install the 'yara' package, the YARA scan is skipped until then"
 
 # 3. Proton
 # Steam isn't needed. Proton goes in $QROOT/_proton (outside $HOME, no sudo needed).

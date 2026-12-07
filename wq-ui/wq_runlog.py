@@ -293,12 +293,15 @@ def _size(p: Path) -> int:
 # history
 
 _NORM_NUM = re.compile(r"\d+")
+# lib-bait.sh ends a bait line with the processes that happened to be running ("- running at that moment: python3, ..."):
+# a lead for the reader, different every run, so it is not part of what the finding is
+_NORM_WHO = re.compile(r" - running at that moment: .*$")
 
 
 def _norm(msg: str) -> str:
-    """A finding with the parts that change every run (pids, times, counts, run folders)
-    flattened, so the same finding in two runs compares equal."""
-    return _NORM_NUM.sub("N", msg).strip()
+    """A finding with the parts that change every run (pids, times, counts, run folders, which processes were
+    running) flattened, so the same finding in two runs compares equal."""
+    return _NORM_NUM.sub("N", _NORM_WHO.sub("", msg)).strip()
 
 
 @dataclass
@@ -310,6 +313,14 @@ class RunSummary:
     n_warn: int
     findings: frozenset[str] = field(default_factory=frozenset)
     findings_raw: tuple[str, ...] = ()
+    levels: tuple[str, ...] = ()         # "WARN" or "ALERT" for each entry of findings_raw
+
+    def level_of(self, msg: str) -> str:
+        """The log level ("WARN", "ALERT") of one of this run's findings, "" when it is not one of them."""
+        for m, lv in zip(self.findings_raw, self.levels):
+            if m == msg:
+                return lv
+        return ""
 
     @property
     def start(self) -> float:
@@ -345,11 +356,12 @@ def summarize_run(run: Run) -> RunSummary:
     alerts = _read(run.alerts, tail=True)
     status, text = core.run_verdict(launch, alerts)
     n_alert, n_warn = core.count_alerts(alerts)
-    raw = []
+    raw, lv = [], []
     for ev in parse_alert_log(alerts):
         if ev.rank >= 1 and not core._ALERT_META.search(ev.msg):
             raw.append(ev.msg)
-    res = RunSummary(run, status, text, n_alert, n_warn, frozenset(_norm(m) for m in raw), tuple(raw))
+            lv.append(ev.level)
+    res = RunSummary(run, status, text, n_alert, n_warn, frozenset(_norm(m) for m in raw), tuple(raw), tuple(lv))
     _SUM_CACHE[key] = res
     return res
 

@@ -301,12 +301,25 @@ def capa_prio(rel, info, is_start, ext, flagged):
     return 1 if ext == ".exe" else 2
 
 
+str_jobs = []      # (path, rel, size, want_embedded): the string scan runs after the walk, spread over a few processes
+
+
 def check_strings(path, rel, size, want_embedded=False):
-    found, embedded = ind.scan_file(path, size, DEADLINE, want_embedded)
-    for cat, fams in found.items():
-        add("ind_" + cat, "%s [%s]" % (rel, ", ".join(fams[:4])))
-    if embedded:
-        add("pe_embedded", "%s (%d)" % (rel, embedded))
+    str_jobs.append((path, rel, size, want_embedded))
+
+
+def run_string_jobs():
+    """The queued string scans, several files at once (wq_indicators.scan_many); the findings are added in walk order."""
+    if not str_jobs:
+        return
+    _progress("static", 0, 0, "scanning %d file(s) for suspicious strings" % len(str_jobs))
+    results = ind.scan_many([(p, sz, we) for p, _r, sz, we in str_jobs], ind.scan_workers(), DEADLINE)
+    for (_p, rel, _sz, _we), (found, embedded) in zip(str_jobs, results):
+        for cat, fams in found.items():
+            add("ind_" + cat, "%s [%s]" % (rel, ", ".join(fams[:4])))
+        if embedded:
+            add("pe_embedded", "%s (%d)" % (rel, embedded))
+    del str_jobs[:]
 
 
 def _looks_text(path):
@@ -645,6 +658,10 @@ def run_external_queue():
                 with _lk:
                     capa_stats["fail"] += 1
     pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    # capa keeps its compiled rules in $XDG_CACHE_HOME, which in the jail is a fresh /tmp every launch. Started all at
+    # once, every worker finds it empty and compiles the whole ruleset itself (about 3x the time of a warm start, and
+    # one big copy of the rules in RAM each). So the first capa run goes alone and the others start from its cache.
+    warm = not (pool and CAPA_BIN)
     try:
         for n, (_p, _sz, path, rel) in enumerate(ext_queue):
             while pool and (len(pending) >= workers or (pending and ext_runs + len(pending) >= EXT_MAX)):
@@ -661,6 +678,10 @@ def run_external_queue():
                       ", %d at once" % workers if workers > 1 else ""), time.time(), limit)
             if pool:
                 pending.add(pool.submit(_analyse_locked, path, rel))
+                if not warm:
+                    while pending:
+                        reap(True)
+                    warm = ext_runs > 0     # a file answered from the hash cache ran nothing: keep going one at a time
             else:
                 _analyse_locked(path, rel)
                 done_n += 1
@@ -881,6 +902,7 @@ def main():
                 skipped_files += 1
                 continue
 
+    run_string_jobs()
     run_external_queue()
 
     # --- YARA Log Scanner ---

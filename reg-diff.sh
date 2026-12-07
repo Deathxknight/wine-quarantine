@@ -108,6 +108,11 @@ case "$MODE" in
       flatten_reg "$AFTER"  | sort -u > "$TMP/after"
       comm -13 "$TMP/before" "$TMP/after" > "$TMP/added"
       comm -23 "$TMP/before" "$TMP/after" > "$TMP/removed"
+      # every change with the key it belongs to (the raw diff above cannot say), for the run report
+      { echo "--- key changes in $f ---"
+        awk '{ print "+\t" $0 }' "$TMP/added" | head -n 2000
+        awk '{ print "-\t" $0 }' "$TMP/removed" | head -n 2000
+        echo; } >> "$DIFFLOG"
       persist_hits "$TMP/added" > "$TMP/hits"
       NHITS=$(grep -c '' "$TMP/hits")
       if [ "$NHITS" -gt 0 ]; then

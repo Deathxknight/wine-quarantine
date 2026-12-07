@@ -197,7 +197,7 @@ IS_NATIVE=0
 
 LIST="$LOGDIR/.clam-list.$$"
 NEWSTAMP="$GAMEDIR/.clam-stamp.new.$$"
-trap 'rm -f "$LIST" "$LIST.f" "$NEWSTAMP"' EXIT
+trap 'rm -f "$LIST" "$LIST.f" "$LIST.bait" "$NEWSTAMP"' EXIT
 touch "$NEWSTAMP"    # taken before the scan, so files written during it are caught next time
 
 : > "$LIST"
@@ -231,6 +231,21 @@ for t in "${TARGETS[@]}"; do
 done
 if [ "$NSKIP" -gt 0 ]; then
   log WARN "ClamAV: $NSKIP file(s) with a newline in their path cannot be scanned and were skipped. That is not normal for a game."
+fi
+# decoy (bait) files hold fake keys and wallets on purpose, so rules fire on them: leave out the ones that are still
+# exactly what was planted. A decoy the program changed, and anything it dropped next to them, is still scanned.
+# CLAM_SCAN_BAIT=1 scans them anyway.
+if [ "${CLAM_SCAN_BAIT:-0}" != 1 ] && [ -s "$GAMEDIR/.wq-bait" ]; then
+  source "$QROOT/lib-bait.sh" 2>/dev/null || true
+  if declare -F wq_bait_intact_list >/dev/null 2>&1; then
+    wq_bait_intact_list "$GAMEDIR" > "$LIST.bait" 2>/dev/null || true
+    if [ -s "$LIST.bait" ]; then
+      NBAIT="$(grep -cFxf "$LIST.bait" "$LIST" 2>/dev/null || true)"
+      grep -Fxvf "$LIST.bait" "$LIST" > "$LIST.f" 2>/dev/null; mv -f "$LIST.f" "$LIST"
+      [ "${NBAIT:-0}" -le 0 ] || log INFO "ClamAV: ${NBAIT} intact decoy (bait) file(s) left out of the scan"
+    fi
+    rm -f "$LIST.bait"
+  fi
 fi
 if [ -n "$CLAM_EXCLUDE_REGEX" ]; then
   grep -Ev -- "$CLAM_EXCLUDE_REGEX" "$LIST" > "$LIST.f" 2>/dev/null; mv -f "$LIST.f" "$LIST"

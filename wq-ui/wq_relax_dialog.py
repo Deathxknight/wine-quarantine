@@ -477,7 +477,7 @@ class RelaxDialog(QDialog):
             box.setWindowTitle("Relaxed settings")
             box.setText(f"{len(self.relaxed)} restriction(s) are switched off for {self.name}.")
             box.setInformativeText("Keep them, or put game.conf back as it was?")
-            b_keep = box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
             b_undo = box.addButton("Undo", QMessageBox.ButtonRole.DestructiveRole)
             b_cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
             box.setEscapeButton(b_cancel)

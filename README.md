@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 <div align="center">
 
 # 🍷 wine-quarantine
@@ -211,3 +212,106 @@ wine-quarantine stands on the shoulders of [firejail](https://github.com/netblue
 ## License
 
 `wine-quarantine` is licensed under the **GNU General Public License v2.0**, see [LICENSE](LICENSE). Bundled third-party rule sets under `third_party/` keep their original licenses (see [third_party/README.md](third_party/README.md)).
+=======
+# wine-quarantine
+
+A Linux sandbox for running programs you don't trust: Windows games and tools through Wine/Proton, plus native scripts, AppImages and ELF binaries. It scans a program before it starts, watches it while it runs, and tells you what it did afterwards.
+
+I built it for cracked games, mod tools and random `.exe` files, the stuff you'd normally either trust blindly or not run at all.
+
+<p align="center"><img src="docs/screenshots/main_page.png" width="900" alt="The wine-quarantine window"></p>
+
+## How a run works
+
+Every launch goes through the same five steps.
+
+1. **Scan.** ClamAV, YARA (bundled rules plus the YARAhub feed), capa, and static checks for packed code, injection imports and disguised executables. A detection, a signature database older than 14 days, or a high-risk score refuses the launch.
+2. **Lock.** The program runs in a [firejail](https://github.com/netblue30/firejail) jail: no network, private home and `/tmp`, no privilege escalation, all capabilities dropped, syscall filter, no D-Bus. Before the program starts, a verifier runs inside the jail and aborts the launch if anything leaks.
+3. **Watch.** A monitor follows the process tree and the files the program touches. Shells, download tools, persistence spots and writes to `system32` are flagged. The first ALERT stops the sandbox.
+4. **Compare.** Afterwards the registry (Windows) or startup files and `~/.ssh` (Linux) are diffed against a snapshot, and anything the run created or changed is scanned again.
+5. **Verdict.** `CLEAN`, `OK, minor notes` or `REVIEW NEEDED`, with full logs in the game's `logs/` folder.
+
+<p align="center"><img src="docs/screenshots/run-summary.png" width="540" alt="A run summary ending in VERDICT: CLEAN"></p>
+
+There are also decoy files: fake browser logins, crypto wallets, SSH and cloud keys, Discord/Telegram/Steam sessions and a `passwords.txt` are planted in the prefix or private home. Nothing legitimate opens them, so the first touch is an ALERT.
+
+## Install
+
+You need Linux, firejail, [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher), `inotify-tools`, Python 3 with PySide6, `curl` and `unzip`. ClamAV, YARA and capa are optional but worth having. Steam is not needed. `install.sh` checks everything and offers to install what's missing on Arch, Debian/Ubuntu and Fedora.
+
+Put it outside your home folder, because firejail hides `$HOME` from the sandbox:
+
+```bash
+sudo mkdir /mnt/wine-quarantine && sudo chown $USER /mnt/wine-quarantine
+git clone https://github.com/Deathxknight/wine-quarantine.git /mnt/wine-quarantine
+cd /mnt/wine-quarantine
+./install.sh    # asks before each step, safe to re-run
+./wq            # open the app
+```
+
+The installer can fetch the ClamAV database, download GE-Proton (about 500 MB, SHA-512 checked) and the umu runtime (about 200 MB), and add a menu entry. `wq-ui/install-menu.sh` adds or removes that entry later.
+
+If something isn't working, `./wq --doctor` checks your setup without opening the window and says how to fix what it finds.
+
+## Using it
+
+In the app, choose **Add > New game…** and pick a folder, `.zip`, `.iso`, `.7z`, `.rar` or a single `.exe`. It works out whether the program is Windows or native Linux without running anything. Select it and press **Launch**. Archives and disk images are unpacked, never mounted or run.
+
+The first launch of a Windows game builds its Wine prefix. That part isn't monitored, so give it a moment.
+
+From a terminal:
+
+```bash
+./new-quarantine.sh "My Game" ~/Downloads/mygame.zip      # Windows
+wq-ui/new-native.sh "My Tool" ~/Downloads/tool.AppImage   # native Linux
+./wq --list                                               # list games
+./wq --run "my game"                                      # launch by name
+```
+
+The tabs on the right of the window:
+
+| Tab | What it does |
+|---|---|
+| Protection | Sandbox switches with four presets, and a shield score from 0 to 100 that updates as you tick boxes |
+| Paths | Extra folders the game may see, read-only or read-write |
+| Network | Off, allow-list, learn mode or open, with live connection attempts |
+| Monitor | Live alerts and the run summary |
+| X-Ray | Treemap of what a run did to the game's folders: existing, changed or new |
+| Runs | History of every run and the sandbox's own pre-launch checks |
+| Entropy | How random each part of a file looks, which is how packed or encrypted code stands out |
+| Findings | Everything YARA, capa, ClamAV and the heuristics found, with a button to scan without launching |
+
+Two buttons worth knowing: **Test sandbox** probes the game's real profile from inside and lists what gets through, and **Relax…** helps when a game exits immediately because a restriction is in its way (common under Proton) by turning restrictions off one at a time until it stays up. Relax never touches the scans, the monitor or the network.
+
+The presets are Strict (everything on, no network), Balanced (most Windows games), Compatibility (adds gamepads and filtered networking) and Trusted (no scanning, for software you already know is safe; the sandbox and live monitor stay on). There are 16 built-in themes. The full tab-by-tab reference is in [wq-ui/README.md](wq-ui/README.md).
+
+A game can be added to Lutris from its context menu. It still launches through wine-quarantine, so the sandbox applies.
+
+## What it can't do
+
+It lowers your risk a lot but does not remove it.
+
+- It's a process sandbox, not a VM. The program shares your kernel, so a kernel bug, a firejail bug or a setting you loosened can let something out. For samples you know are hostile, run it inside a throwaway VM as well, with the network off.
+- Detection is evidence, not proof. Rules have false positives (honest installers get flagged) and false negatives (new malware has no signature). The monitor polls, so a process that lives for a second or two can slip through.
+- The shield score summarises your settings. A 100 means every switch is on, not that the program is safe.
+- Launch scripts you attach run outside the sandbox with your permissions. Only attach ones you wrote.
+
+The [threat model](docs/TECHNICAL.md#threat-model-and-limits) goes into more detail.
+
+## Docs
+
+- [Technical guide](docs/TECHNICAL.md): architecture, the launch pipeline, every setting, tests, troubleshooting
+- [App reference](wq-ui/README.md): the Qt front end
+- [Changelog](CHANGELOG.md)
+- [Bundled rules](third_party/README.md): where the YARA and capa rules come from and their licenses
+
+Run the tests with `./run-tests.sh`. To update, `git pull` and re-run `./install.sh`.
+
+If you manage to escape the sandbox, please open an issue and tell me how. Kernel and firejail escapes are welcome reports.
+
+## License
+
+GPL-2.0, see [LICENSE](LICENSE). The rule sets in `third_party/` keep their own licenses: signature-base (Detection Rule License 1.1), Yara-Rules (GPL-2.0) and capa-rules (Apache-2.0). YARAhub rules are downloaded on demand and carry their own licenses.
+
+Built on firejail, umu-launcher, GE-Proton, ClamAV, YARA and Mandiant's capa.
+>>>>>>> e5ad242 (Merge origin/main, add bait files, Lutris, Linux monitor; clean up repo and rewrite README)

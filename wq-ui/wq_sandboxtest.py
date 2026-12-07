@@ -7,7 +7,7 @@ import shutil
 import signal
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
                                QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -102,7 +102,11 @@ class SandboxTestDialog(QDialog):
                 return
         try:
             self.profile = probe.effective_profile(self.game, self.defaults)
-            d = probe.prepare(self.qroot, self.profile)
+            # probe.sh draws nothing, so with Xephyr on, its default 800x600 window would just sit there blank.
+            # Same isolation, tiny window (the size is not part of what is tested, so the recorded profile keeps
+            # the real value).
+            small = dict(self.profile, FJ_XEPHYR_SIZE=[probe.TEST_XEPHYR_SIZE])
+            d = probe.prepare(self.qroot, small)
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "Can't set up the test", str(e))
             return

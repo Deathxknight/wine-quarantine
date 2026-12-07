@@ -109,7 +109,9 @@ if [ -x "$QROOT/wq-scan.sh" ]; then
 fi
 
 # 2. signature database age. Same lookup as wq-scan.sh, so both agree on which database is used.
-if [ "${CLAM_USE_DAEMON:-0}" != 1 ] && { [ -n "${CLAM_BIN:-}" ] || command -v clamscan >/dev/null 2>&1; }; then
+#    Not looked at when ClamAV is switched off for this game (CLAM_SCAN=0, e.g. the Trusted preset): stale signatures
+#    mean nothing then, and the ALERT line would only taint the run.
+if [ "$(conf_get CLAM_SCAN 1)" != 0 ] && [ "${CLAM_USE_DAEMON:-0}" != 1 ] && { [ -n "${CLAM_BIN:-}" ] || command -v clamscan >/dev/null 2>&1; }; then
   # an explicit CLAM_DB_DIR is the only place looked at (same rule as wq-scan.sh)
   if [ -n "${CLAM_DB_DIR:-}" ]; then PDBDIRS=("$CLAM_DB_DIR"); else PDBDIRS=(/var/lib/clamav /var/clamav /usr/local/share/clamav /usr/share/clamav); fi
   for d in "${PDBDIRS[@]}"; do

@@ -10,12 +10,76 @@
 # shellcheck source=lib-firejail.sh
 declare -F wq_helper_jail >/dev/null 2>&1 || . "$(dirname "${BASH_SOURCE[0]}")/lib-firejail.sh"
 
+# wq_extract_guard <pid> <destdir> <flagfile>
+# Runs beside an extractor and stops it when it writes too much. A "zip bomb" is a small archive that
+# unpacks to terabytes; without a limit it fills the disk, and the 2 hour timeout alone does not help.
+# Two limits, both checked every few seconds:
+#   WQ_EXTRACT_MAX_GB       most the unpacked tree may reach (default 200; 0 = no cap)
+#   WQ_EXTRACT_MIN_FREE_GB  stop while this much is still free on that disk (default 2; 0 = no check)
+wq_extract_guard() {
+  local pid="$1" dest="$2" flag="$3" max_gb="${WQ_EXTRACT_MAX_GB:-200}" min_free_gb="${WQ_EXTRACT_MIN_FREE_GB:-2}"
+  local used_kb free_kb why
+  [[ "$max_gb" =~ ^[0-9]+$ ]] || max_gb=200
+  [[ "$min_free_gb" =~ ^[0-9]+$ ]] || min_free_gb=2
+  [ "$max_gb" = 0 ] && [ "$min_free_gb" = 0 ] && return 0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "${WQ_EXTRACT_GUARD_INTERVAL:-3}"
+    why=""
+    if [ "$max_gb" != 0 ]; then
+      used_kb="$(du -sk -- "$dest" 2>/dev/null | cut -f1)"
+      if [ -n "$used_kb" ] && [ "$used_kb" -gt $((max_gb * 1024 * 1024)) ]; then
+        why="the unpacked files passed the ${max_gb} GB limit (WQ_EXTRACT_MAX_GB)"
+      fi
+    fi
+    if [ -z "$why" ] && [ "$min_free_gb" != 0 ]; then
+      free_kb="$(df -Pk -- "$dest" 2>/dev/null | awk 'NR==2 {print $4}')"
+      if [ -n "$free_kb" ] && [ "$free_kb" -lt $((min_free_gb * 1024 * 1024)) ]; then
+        why="the disk is down to ${min_free_gb} GB free (WQ_EXTRACT_MIN_FREE_GB)"
+      fi
+    fi
+    if [ -n "$why" ]; then
+      printf '%s\n' "$why" > "$flag"
+      kill -TERM "$pid" 2>/dev/null
+      sleep 2
+      kill -KILL "$pid" 2>/dev/null
+      return 0
+    fi
+  done
+}
+
+# wq_run_guarded <destdir> <command> [args...]: runs the command with the size guard beside it.
+# Returns the command's status, or 98 when the guard had to stop it. Ctrl-C and SIGTERM reach the command
+# (a background job in a script would otherwise ignore Ctrl-C).
+wq_run_guarded() {
+  local dest="$1"; shift
+  local flag pid gpid rc=0
+  flag="$(mktemp)" || return 1
+  "$@" &
+  pid=$!
+  wq_extract_guard "$pid" "$dest" "$flag" &
+  gpid=$!
+  # shellcheck disable=SC2064  # $pid must be expanded now, not when the signal arrives
+  trap "kill -TERM $pid 2>/dev/null" INT TERM
+  wait "$pid" || rc=$?
+  # a trapped signal ends the first wait early; give the command time to exit
+  while kill -0 "$pid" 2>/dev/null; do wait "$pid" 2>/dev/null || rc=$?; done
+  trap - INT TERM
+  kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null
+  if [ -s "$flag" ]; then
+    echo "wq: unpacking stopped: $(cat "$flag")." >&2
+    echo "wq: this can be a decompression bomb. Raise WQ_EXTRACT_MAX_GB in config.local.sh only for an archive you expect to be that big." >&2
+    rc=98
+  fi
+  rm -f "$flag"
+  return "$rc"
+}
+
 # wq_xrun <destdir> <command> [args...]
 wq_xrun() {
   local dest="$1"; shift
   if [ "${WQ_EXTRACT_SANDBOX:-1}" = 0 ]; then
     echo "wq: WARNING: unpacking on the host without a sandbox (WQ_EXTRACT_SANDBOX=0)" >&2
-    "$@"; return
+    wq_run_guarded "$dest" "$@"; return
   fi
   local jopts=() a rp
   # an input file under /tmp would be invisible in a private /tmp
@@ -29,7 +93,7 @@ wq_xrun() {
     echo "wq: (WQ_EXTRACT_SANDBOX=0 in config.local.sh unpacks on the host instead, which is the risk this avoids)" >&2
     return 97
   fi
-  "${WQ_HJAIL[@]}" "--timeout=${WQ_EXTRACT_TIMEOUT:-02:00:00}" -- "$@"
+  wq_run_guarded "$dest" "${WQ_HJAIL[@]}" "--timeout=${WQ_EXTRACT_TIMEOUT:-02:00:00}" -- "$@"
 }
 
 # path of a 7-Zip binary, or nothing

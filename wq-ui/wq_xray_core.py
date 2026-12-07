@@ -820,11 +820,57 @@ def take_baseline(game_path: Path | str, cache_dir: Path | str | None = None) ->
     return dest, len(snap)
 
 
+def merge_bait(game_path: Path | str, cache_dir: Path | str | None = None) -> int:
+    """Add the decoy credential files (the launcher's <game>/.wq-bait manifest, lines "F<TAB>group<TAB>path<TAB>sha")
+    to the saved baseline as files that already exist. The launcher plants them AFTER the UI took the pre-launch
+    baseline (and re-plants one that was changed or removed), so without this they show up as dropped files.
+    Only paths missing from the baseline are added, with their current size and mtime; a baseline that does not
+    exist yet is left alone (it will be taken after the decoys are in place). Returns how many were added."""
+    gp = Path(game_path)
+    gp = gp.parent.resolve() / gp.name
+    dest = baseline_path(cache_dir if cache_dir is not None else default_cache_dir(), gp)
+    base, taken, tops = load_baseline_info(dest)
+    if base is None:
+        return 0
+    added = 0
+    try:
+        lines = (gp / ".wq-bait").read_text(errors="replace").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) < 3 or parts[0] != "F":
+            continue
+        rel = parts[2]
+        if rel in base or rel.split("/", 1)[0] not in tops or ".." in rel.split("/"):
+            continue
+        try:
+            st = os.stat(gp / rel, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        base[rel] = (st.st_size, st.st_mtime_ns)
+        added += 1
+    if added:
+        save_baseline(dest, base, taken=taken, tops=tops)
+    return added
+
+
 def main(argv: list[str] | None = None) -> int:
     import sys
     args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) == 2 and args[0] == "--merge-bait":
+        try:
+            n = merge_bait(args[1])
+        except OSError as e:
+            print(f"X-Ray baseline: decoys not merged: {e}", file=sys.stderr)
+            return 1
+        if n:
+            print(f"X-Ray baseline: {n} decoy file(s) added as existing files")
+        return 0
     if len(args) != 2 or args[0] != "--baseline":
-        print("usage: wq_xray_core.py --baseline <game folder>", file=sys.stderr)
+        print("usage: wq_xray_core.py --baseline <game folder> | --merge-bait <game folder>", file=sys.stderr)
         return 2
     if not (Path(args[1]) / "game").is_dir():
         print(f"X-Ray baseline: {args[1]} has no game/ folder", file=sys.stderr)
